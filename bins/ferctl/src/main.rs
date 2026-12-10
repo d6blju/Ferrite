@@ -9,6 +9,11 @@ use fe_devices::{
 use fe_proto::{
     decode_frame, encode_frame, DaemonRequest, DaemonResponse, PersistPolicy, RiskLevel, TaskStatus,
 };
+use fe_vm::{
+    build_down_commands, build_up_commands, compact_sparse_file, create_sparse_file,
+    measure_sparse_file, read_recent_metrics, render_compact_plan, render_wslconfig, VmBackend,
+    VmSpec,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
@@ -65,6 +70,49 @@ enum Command {
     Dev {
         #[command(subcommand)]
         sub: DevCmd,
+    },
+    /// Manage Ferrite micro-VM lifecycle and host-side memory/disk reclamation
+    Vm {
+        #[command(subcommand)]
+        sub: VmCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VmCmd {
+    /// Prepare micro-VM configuration & sparse data disk (and print/run start commands)
+    Up {
+        #[arg(long, default_value = "wsl2")]
+        backend: String,
+        #[arg(long, default_value_t = 1024)]
+        memory_mb: u32,
+        #[arg(long, default_value_t = 20)]
+        data_disk_gb: u32,
+        #[arg(long)]
+        data_disk: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show VM daemon health, sparse disk occupancy, and recent host reclaim metrics
+    Status {
+        #[arg(long)]
+        data_disk: Option<PathBuf>,
+        #[arg(long)]
+        metrics_dir: Option<PathBuf>,
+    },
+    /// Reclaim sparse virtual disk holes and record host metrics
+    Compact {
+        #[arg(long, default_value = "linux")]
+        backend: String,
+        #[arg(long)]
+        data_disk: PathBuf,
+        #[arg(long)]
+        metrics_dir: Option<PathBuf>,
+    },
+    /// Show/run micro-VM shutdown commands
+    Down {
+        #[arg(long, default_value = "wsl2")]
+        backend: String,
     },
 }
 
@@ -333,6 +381,113 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Command::Vm { sub } => match sub {
+            VmCmd::Up {
+                backend,
+                memory_mb,
+                data_disk_gb,
+                data_disk,
+                dry_run,
+            } => {
+                let be = VmBackend::parse_str(&backend)
+                    .ok_or_else(|| format!("unknown VM backend: {backend}"))?;
+                let disk_path = data_disk
+                    .unwrap_or_else(|| cli.data_dir.join("ferrite-data.img"));
+                let spec = VmSpec {
+                    backend: be,
+                    memory_mb,
+                    data_disk_gb,
+                    data_disk_path: disk_path.clone(),
+                    ..VmSpec::default()
+                };
+                if be == VmBackend::Wsl2 {
+                    println!("# Recommended .wslconfig:\n{}", render_wslconfig(&spec));
+                }
+                if !dry_run && !disk_path.exists() {
+                    let logical = (data_disk_gb as u64) * 1024 * 1024 * 1024;
+                    create_sparse_file(&disk_path, logical)?;
+                    println!("created sparse data disk {} ({} GB logical)", disk_path.display(), data_disk_gb);
+                }
+                for cmd in build_up_commands(&spec) {
+                    println!("cmd: {cmd}");
+                }
+            }
+            VmCmd::Status {
+                data_disk,
+                metrics_dir,
+            } => {
+                match send_request(&cli.socket, DaemonRequest::Ping).await {
+                    Ok(DaemonResponse::Pong { version, pid }) => {
+                        println!("daemon: alive version={version} pid={pid}");
+                    }
+                    Ok(other) => println!("daemon: {other:?}"),
+                    Err(e) => println!("daemon: unreachable ({e})"),
+                }
+                let disk = data_disk
+                    .unwrap_or_else(|| cli.data_dir.join("ferrite-data.img"));
+                if disk.exists() {
+                    let (logical, actual) = measure_sparse_file(&disk)?;
+                    println!(
+                        "vdisk: {} logical={}B actual={}B",
+                        disk.display(),
+                        logical,
+                        actual
+                    );
+                }
+                let mdir = metrics_dir.unwrap_or_else(|| cli.data_dir.clone());
+                let hist = read_recent_metrics(&mdir, 5)?;
+                if let Some(last) = hist.last() {
+                    println!(
+                        "last_reclaim: ts={} backend={} reclaimed={}B actual={}B rss={}KB",
+                        last.ts_ms,
+                        last.backend,
+                        last.reclaimed_bytes,
+                        last.vdisk_actual_bytes,
+                        last.vm_rss_kb
+                    );
+                }
+            }
+            VmCmd::Compact {
+                backend,
+                data_disk,
+                metrics_dir,
+            } => {
+                let be = VmBackend::parse_str(&backend).unwrap_or(VmBackend::LinuxLocal);
+                let mdir = metrics_dir.unwrap_or_else(|| cli.data_dir.clone());
+                if data_disk.exists() {
+                    let (_, before) = measure_sparse_file(&data_disk)?;
+                    let m = compact_sparse_file(&data_disk, Some(&mdir), be)?;
+                    println!(
+                        "compacted {} logical={}B actual={}B->{}B reclaimed={}B",
+                        data_disk.display(),
+                        m.vdisk_logical_bytes,
+                        before,
+                        m.vdisk_actual_bytes,
+                        m.reclaimed_bytes
+                    );
+                } else {
+                    let spec = VmSpec {
+                        backend: be,
+                        data_disk_path: data_disk,
+                        ..VmSpec::default()
+                    };
+                    for step in render_compact_plan(&spec) {
+                        println!("plan: {step}");
+                    }
+                }
+            }
+            VmCmd::Down { backend } => {
+                let be = VmBackend::parse_str(&backend)
+                    .ok_or_else(|| format!("unknown VM backend: {backend}"))?;
+                let spec = VmSpec {
+                    backend: be,
+                    ..VmSpec::default()
+                };
+                for cmd in build_down_commands(&spec) {
+                    println!("cmd: {cmd}");
+                }
+            }
+        },
     }
 
     Ok(())

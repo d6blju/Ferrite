@@ -1,0 +1,9 @@
+# Ferrite Windows WSL2 host-side memory & disk reclaim template (~/.wslconfig)
+[wsl2]
+memory=1024MB
+swap=0
+pageReporting=true
+
+[experimental]
+autoMemoryReclaim=dropcache
+sparseVhd=true

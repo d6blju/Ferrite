@@ -7,5 +7,6 @@ license.workspace = true
 [dependencies]
 fe-proto = { path = "../../crates/fe-proto" }
 fe-devices = { path = "../../crates/fe-devices" }
+fe-vm = { path = "../../crates/fe-vm" }
 clap.workspace = true
 tokio.workspace = true
