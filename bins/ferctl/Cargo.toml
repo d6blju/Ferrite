@@ -1,0 +1,10 @@
+[package]
+name = "ferctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fe-proto = { path = "../../crates/fe-proto" }
+clap.workspace = true
+tokio.workspace = true

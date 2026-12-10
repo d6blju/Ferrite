@@ -1,0 +1,16 @@
+[package]
+name = "fe-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fe-proto = { path = "../fe-proto" }
+fe-dsl = { path = "../fe-dsl" }
+fe-io = { path = "../fe-io" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,657 @@
+use fe_proto::{RiskLevel, Target};
+use serde::{Deserialize, Serialize};
+
+use crate::batch::{parse_batch, BatchProgram};
+use crate::DslError;
+
+/// Compact state registers stored in Context Section ②.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StateRegister {
+    /// `S:` task status/turn/step/goal summary.
+    pub status: Option<String>,
+    /// `F:` seen file versions summary.
+    pub files: Vec<String>,
+    /// `H:` active handles summary.
+    pub handles: Vec<String>,
+    /// `N:` notes or saved playbooks.
+    pub notes: Vec<String>,
+    /// `E:` most recent structured error.
+    pub error: Option<String>,
+}
+
+impl StateRegister {
+    /// Render registers into compact multi-line format.
+    pub fn to_lines(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(s) = &self.status {
+            lines.push(format!("S:{s}"));
+        }
+        if !self.files.is_empty() {
+            lines.push(format!("F:{}", self.files.join(",")));
+        }
+        if !self.handles.is_empty() {
+            lines.push(format!("H:{}", self.handles.join(",")));
+        }
+        if !self.notes.is_empty() {
+            lines.push(format!("N:{}", self.notes.join(",")));
+        }
+        if let Some(e) = &self.error {
+            lines.push(format!("E:{e}"));
+        }
+        lines.join("\n")
+    }
+
+    /// Parse register lines back into a `StateRegister`.
+    pub fn parse_lines(input: &str) -> Result<Self, DslError> {
+        let mut reg = Self::default();
+        for raw in input.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some(v) = raw.strip_prefix("S:") {
+                reg.status = Some(v.to_string());
+            } else if let Some(v) = raw.strip_prefix("F:") {
+                reg.files = split_csv(v);
+            } else if let Some(v) = raw.strip_prefix("H:") {
+                reg.handles = split_csv(v);
+            } else if let Some(v) = raw.strip_prefix("N:") {
+                reg.notes = split_csv(v);
+            } else if let Some(v) = raw.strip_prefix("E:") {
+                reg.error = Some(v.to_string());
+            } else {
+                return Err(DslError::InvalidRegister(raw.to_string()));
+            }
+        }
+        Ok(reg)
+    }
+}
+
+fn split_csv(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Query variants for `mem_read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemReadQuery {
+    Range { start: usize, end: usize },
+    Grep { pattern: String, max_matches: usize },
+    Count { pattern: String },
+}
+
+/// Primitive or batch calls returned by the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrimitiveCall {
+    Exec {
+        target: Target,
+        cmd: String,
+        risk: RiskLevel,
+    },
+    MemRead {
+        handle: String,
+        query: MemReadQuery,
+    },
+    Batch(BatchProgram),
+    RunPlaybook {
+        name: String,
+        target: Option<String>,
+    },
+    Outline {
+        path: String,
+        depth: usize,
+    },
+    ReadCode {
+        path: String,
+        sym: Option<String>,
+        range: Option<(usize, usize)>,
+    },
+    FindCode {
+        pattern: String,
+        kind: String,
+    },
+    PatchCode {
+        path: String,
+        base: u32,
+        search: String,
+        replace: String,
+        check: Option<String>,
+        check_cmd: Option<String>,
+    },
+    CheckCode {
+        kind: String,
+        cmd: Option<String>,
+    },
+    Done {
+        summary: String,
+    },
+}
+
+impl PrimitiveCall {
+    pub fn to_dsl(&self) -> String {
+        match self {
+            Self::Exec { target, cmd, risk } => {
+                let tgt = match target {
+                    Target::Local => String::new(),
+                    Target::Device(alias) => format!(" @{alias}"),
+                };
+                format!("exec {risk}{tgt} {cmd}")
+            }
+            Self::MemRead { handle, query } => {
+                let h = if handle.starts_with("H:") {
+                    handle.clone()
+                } else {
+                    format!("H:{handle}")
+                };
+                match query {
+                    MemReadQuery::Range { start, end } => {
+                        format!("mem_read {h} range={start}-{end}")
+                    }
+                    MemReadQuery::Grep {
+                        pattern,
+                        max_matches,
+                    } => {
+                        format!("mem_read {h} grep={pattern} max={max_matches}")
+                    }
+                    MemReadQuery::Count { pattern } => format!("mem_read {h} count={pattern}"),
+                }
+            }
+            Self::Batch(prog) => prog.to_dsl(),
+            Self::RunPlaybook { name, target } => match target {
+                Some(t) => format!("N:run {name} {t}"),
+                None => format!("N:run {name}"),
+            },
+            Self::Outline { path, depth } => format!("outline {path} depth={depth}"),
+            Self::ReadCode { path, sym, range } => {
+                if let Some(s) = sym {
+                    format!("read {path} sym={s}")
+                } else if let Some((a, b)) = range {
+                    format!("read {path} range={a}-{b}")
+                } else {
+                    format!("read {path}")
+                }
+            }
+            Self::FindCode { pattern, kind } => format!("find {pattern} kind={kind}"),
+            Self::PatchCode {
+                path,
+                base,
+                search,
+                replace,
+                check,
+                check_cmd,
+            } => {
+                let mut hdr = format!("patch {path} base=v{base}");
+                if let Some(ck) = check {
+                    hdr.push_str(&format!(" check={ck}"));
+                }
+                if let Some(cc) = check_cmd {
+                    hdr.push_str(&format!(" cmd={cc}"));
+                }
+                format!("{hdr}\n<<<SEARCH\n{search}\n===REPLACE\n{replace}\n>>>END")
+            }
+            Self::CheckCode { kind, cmd } => match cmd {
+                Some(c) => format!("check {kind} cmd={c}"),
+                None => format!("check {kind}"),
+            },
+            Self::Done { summary } => format!("done {summary}"),
+        }
+    }
+}
+
+/// Parse a primitive call, batch program (`B:...`), or playbook invocation (`N:run ...`).
+pub fn parse_primitive(input: &str) -> Result<PrimitiveCall, DslError> {
+    let unfenced: Vec<&str> = input
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .collect();
+
+    let Some(&line) = unfenced.first() else {
+        return Err(DslError::InvalidPrimitive(input.to_string()));
+    };
+
+    if line.starts_with("B:") {
+        let joined = unfenced.join("\n");
+        let prog = parse_batch(&joined)?;
+        return Ok(PrimitiveCall::Batch(prog));
+    }
+
+    if let Some(rest) = line.strip_prefix("patch") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_patch_block(input);
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("outline") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_outline(rest.trim(), line);
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("read") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_read_code(rest.trim(), line);
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("find") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_find_code(rest.trim(), line);
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("check") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_check_code(rest.trim(), line);
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("N:run") {
+        if rest.starts_with(char::is_whitespace) {
+            let mut parts = rest.split_whitespace();
+            let Some(name) = parts.next() else {
+                return Err(DslError::InvalidPrimitive(line.to_string()));
+            };
+            let target = parts.next().map(|t| t.trim_start_matches('@').to_string());
+            if parts.next().is_some() {
+                return Err(DslError::InvalidPrimitive(line.to_string()));
+            }
+            return Ok(PrimitiveCall::RunPlaybook {
+                name: name.to_string(),
+                target,
+            });
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("done") {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            let summary = rest.trim();
+            if summary.is_empty() {
+                return Err(DslError::InvalidPrimitive("done requires a summary".into()));
+            }
+            return Ok(PrimitiveCall::Done {
+                summary: summary.to_string(),
+            });
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("mem_read") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_mem_read(rest.trim(), line);
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("exec") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_exec(rest.trim(), line);
+        }
+    }
+
+    Err(DslError::InvalidPrimitive(line.to_string()))
+}
+
+fn parse_exec(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
+    let mut s = rest.trim_start();
+    let mut risk = RiskLevel::R0;
+    let mut target = Target::Local;
+
+    // Optional risk prefix (R0/R1/R2/R3)
+    if let Some((first, tail)) = split_first_token(s) {
+        if let Some(r) = RiskLevel::parse_str(first) {
+            risk = r;
+            s = tail.trim_start();
+        }
+    }
+
+    // Optional @alias target
+    if let Some((first, tail)) = split_first_token(s) {
+        if let Some(alias) = first.strip_prefix('@') {
+            if alias.is_empty() {
+                return Err(DslError::InvalidPrimitive(full.to_string()));
+            }
+            target = Target::Device(alias.to_string());
+            s = tail.trim_start();
+        }
+    }
+
+    if s.is_empty() {
+        return Err(DslError::InvalidPrimitive(full.to_string()));
+    }
+
+    Ok(PrimitiveCall::Exec {
+        target,
+        cmd: s.to_string(),
+        risk,
+    })
+}
+
+fn parse_mem_read(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
+    let (handle_tok, tail) =
+        split_first_token(rest).ok_or_else(|| DslError::InvalidPrimitive(full.to_string()))?;
+    let handle = if handle_tok.starts_with("H:") {
+        handle_tok.to_string()
+    } else {
+        format!("H:{handle_tok}")
+    };
+
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return Ok(PrimitiveCall::MemRead {
+            handle,
+            query: MemReadQuery::Range { start: 1, end: 50 },
+        });
+    }
+
+    let mut max_matches = 20usize;
+    let mut query: Option<MemReadQuery> = None;
+
+    for tok in tail.split_whitespace() {
+        if let Some(r) = tok.strip_prefix("range=") {
+            let (a, b) = r
+                .split_once('-')
+                .ok_or_else(|| DslError::InvalidPrimitive(full.to_string()))?;
+            let start = a
+                .parse()
+                .map_err(|_| DslError::InvalidPrimitive(full.to_string()))?;
+            let end = b
+                .parse()
+                .map_err(|_| DslError::InvalidPrimitive(full.to_string()))?;
+            query = Some(MemReadQuery::Range { start, end });
+        } else if let Some(pat) = tok.strip_prefix("grep=") {
+            query = Some(MemReadQuery::Grep {
+                pattern: pat.to_string(),
+                max_matches,
+            });
+        } else if let Some(pat) = tok.strip_prefix("count=") {
+            query = Some(MemReadQuery::Count {
+                pattern: pat.to_string(),
+            });
+        } else if let Some(m) = tok.strip_prefix("max=") {
+            max_matches = m
+                .parse()
+                .map_err(|_| DslError::InvalidPrimitive(full.to_string()))?;
+            if let Some(MemReadQuery::Grep {
+                max_matches: ref mut mm,
+                ..
+            }) = query
+            {
+                *mm = max_matches;
+            }
+        } else {
+            return Err(DslError::InvalidPrimitive(full.to_string()));
+        }
+    }
+
+    let query = query.ok_or_else(|| DslError::InvalidPrimitive(full.to_string()))?;
+    Ok(PrimitiveCall::MemRead { handle, query })
+}
+
+fn parse_outline(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
+    let mut parts = rest.split_whitespace();
+    let Some(path) = parts.next() else {
+        return Err(DslError::InvalidPrimitive(full.to_string()));
+    };
+    let mut depth = 2usize;
+    for tok in parts {
+        if let Some(v) = tok.strip_prefix("depth=") {
+            depth = v
+                .parse()
+                .map_err(|_| DslError::InvalidPrimitive(full.to_string()))?;
+        } else {
+            return Err(DslError::InvalidPrimitive(full.to_string()));
+        }
+    }
+    Ok(PrimitiveCall::Outline {
+        path: path.to_string(),
+        depth,
+    })
+}
+
+fn parse_read_code(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
+    let mut parts = rest.split_whitespace();
+    let Some(path) = parts.next() else {
+        return Err(DslError::InvalidPrimitive(full.to_string()));
+    };
+    let mut sym = None;
+    let mut range = None;
+    for tok in parts {
+        if let Some(s) = tok.strip_prefix("sym=") {
+            sym = Some(s.to_string());
+        } else if let Some(r) = tok.strip_prefix("range=") {
+            let (a, b) = r
+                .split_once('-')
+                .ok_or_else(|| DslError::InvalidPrimitive(full.to_string()))?;
+            let start = a
+                .parse()
+                .map_err(|_| DslError::InvalidPrimitive(full.to_string()))?;
+            let end = b
+                .parse()
+                .map_err(|_| DslError::InvalidPrimitive(full.to_string()))?;
+            range = Some((start, end));
+        } else {
+            return Err(DslError::InvalidPrimitive(full.to_string()));
+        }
+    }
+    Ok(PrimitiveCall::ReadCode {
+        path: path.to_string(),
+        sym,
+        range,
+    })
+}
+
+fn parse_find_code(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
+    let mut parts = rest.split_whitespace();
+    let Some(pattern) = parts.next() else {
+        return Err(DslError::InvalidPrimitive(full.to_string()));
+    };
+    let mut kind = "ref".to_string();
+    for tok in parts {
+        if let Some(k) = tok.strip_prefix("kind=") {
+            kind = k.to_string();
+        } else {
+            return Err(DslError::InvalidPrimitive(full.to_string()));
+        }
+    }
+    Ok(PrimitiveCall::FindCode {
+        pattern: pattern.to_string(),
+        kind,
+    })
+}
+
+fn parse_check_code(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
+    let (kind, tail) =
+        split_first_token(rest).ok_or_else(|| DslError::InvalidPrimitive(full.to_string()))?;
+    let tail = tail.trim();
+    let cmd = if tail.is_empty() {
+        None
+    } else if let Some(c) = tail.strip_prefix("cmd=") {
+        Some(c.to_string())
+    } else {
+        return Err(DslError::InvalidPrimitive(full.to_string()));
+    };
+    Ok(PrimitiveCall::CheckCode {
+        kind: kind.to_string(),
+        cmd,
+    })
+}
+
+fn parse_patch_block(input: &str) -> Result<PrimitiveCall, DslError> {
+    let raw_lines: Vec<&str> = input
+        .lines()
+        .filter(|l| !l.trim().starts_with("```"))
+        .collect();
+    let header_idx = raw_lines
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .ok_or_else(|| DslError::InvalidPrimitive(input.to_string()))?;
+    let header = raw_lines[header_idx].trim();
+    let rest = header
+        .strip_prefix("patch")
+        .map(str::trim)
+        .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+
+    let mut hparts = rest.split_whitespace();
+    let path = hparts
+        .next()
+        .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?
+        .to_string();
+    let base_tok = hparts
+        .next()
+        .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+    let base: u32 = base_tok
+        .strip_prefix("base=v")
+        .or_else(|| base_tok.strip_prefix("base="))
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+
+    let mut check = None;
+    let mut check_cmd = None;
+    let remaining: Vec<&str> = hparts.collect();
+    let mut ri = 0;
+    while ri < remaining.len() {
+        let tok = remaining[ri];
+        if let Some(ck) = tok.strip_prefix("check=") {
+            check = Some(ck.to_string());
+            ri += 1;
+        } else if let Some(first_cmd) = tok.strip_prefix("cmd=") {
+            let mut cmd_parts = vec![first_cmd];
+            cmd_parts.extend_from_slice(&remaining[ri + 1..]);
+            check_cmd = Some(cmd_parts.join(" "));
+            break;
+        } else {
+            return Err(DslError::InvalidPrimitive(header.to_string()));
+        }
+    }
+
+    let body = &raw_lines[header_idx + 1..];
+    let s_idx = body
+        .iter()
+        .position(|l| l.trim() == "<<<SEARCH")
+        .ok_or_else(|| DslError::InvalidPrimitive("patch missing <<<SEARCH".into()))?;
+    let r_idx = body
+        .iter()
+        .position(|l| l.trim() == "===REPLACE")
+        .ok_or_else(|| DslError::InvalidPrimitive("patch missing ===REPLACE".into()))?;
+    let e_idx = body
+        .iter()
+        .position(|l| l.trim() == ">>>END")
+        .ok_or_else(|| DslError::InvalidPrimitive("patch missing >>>END".into()))?;
+
+    if !(s_idx < r_idx && r_idx < e_idx) {
+        return Err(DslError::InvalidPrimitive("malformed patch markers".into()));
+    }
+
+    let search = body[s_idx + 1..r_idx].join("\n");
+    let replace = body[r_idx + 1..e_idx].join("\n");
+
+    Ok(PrimitiveCall::PatchCode {
+        path,
+        base,
+        search,
+        replace,
+        check,
+        check_cmd,
+    })
+}
+
+fn split_first_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    match s.find(char::is_whitespace) {
+        Some(idx) => Some((&s[..idx], &s[idx..])),
+        None => Some((s, "")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_register_roundtrip() {
+        let reg = StateRegister {
+            status: Some("Running|turn=3|step=5".into()),
+            files: vec!["src/auth.rs#v4@L40-88".into()],
+            handles: vec!["H:m1(120L)".into()],
+            notes: vec!["diag_ngx@h42".into()],
+            error: Some("IDLE_TIMEOUT@5".into()),
+        };
+        let rendered = reg.to_lines();
+        let parsed = StateRegister::parse_lines(&rendered).unwrap();
+        assert_eq!(reg, parsed);
+    }
+
+    #[test]
+    fn primitive_calls_roundtrip() {
+        let exec = PrimitiveCall::Exec {
+            target: Target::Device("h42".into()),
+            cmd: "tail -n 20 /var/log/nginx/error.log".into(),
+            risk: RiskLevel::R0,
+        };
+        assert_eq!(parse_primitive(&exec.to_dsl()).unwrap(), exec);
+
+        let mr = PrimitiveCall::MemRead {
+            handle: "H:m1".into(),
+            query: MemReadQuery::Grep {
+                pattern: "CRITICAL".into(),
+                max_matches: 10,
+            },
+        };
+        assert_eq!(parse_primitive(&mr.to_dsl()).unwrap(), mr);
+
+        let done = PrimitiveCall::Done {
+            summary: "Found 2 critical errors in log".into(),
+        };
+        assert_eq!(parse_primitive(&done.to_dsl()).unwrap(), done);
+
+        let batch_txt = "B:max=4,t=10s\n1 ls /tmp ?empty>R:empty\n2 cat /etc/hosts @keep\nR";
+        let parsed_batch = parse_primitive(batch_txt).unwrap();
+        assert!(matches!(parsed_batch, PrimitiveCall::Batch(ref b) if b.steps.len() == 2));
+
+        let pb = parse_primitive("N:run diag_ngx h42").unwrap();
+        assert_eq!(
+            pb,
+            PrimitiveCall::RunPlaybook {
+                name: "diag_ngx".into(),
+                target: Some("h42".into()),
+            }
+        );
+        assert_eq!(pb.to_dsl(), "N:run diag_ngx h42");
+
+        let ol = PrimitiveCall::Outline {
+            path: "src".into(),
+            depth: 3,
+        };
+        assert_eq!(parse_primitive(&ol.to_dsl()).unwrap(), ol);
+
+        let rd = PrimitiveCall::ReadCode {
+            path: "src/lib.rs".into(),
+            sym: Some("verify".into()),
+            range: None,
+        };
+        assert_eq!(parse_primitive(&rd.to_dsl()).unwrap(), rd);
+
+        let fn_call = PrimitiveCall::FindCode {
+            pattern: "check_token".into(),
+            kind: "def".into(),
+        };
+        assert_eq!(parse_primitive(&fn_call.to_dsl()).unwrap(), fn_call);
+
+        let pt = PrimitiveCall::PatchCode {
+            path: "src/lib.rs".into(),
+            base: 2,
+            search: "    a + b".into(),
+            replace: "    a * b".into(),
+            check: Some("test".into()),
+            check_cmd: None,
+        };
+        assert_eq!(parse_primitive(&pt.to_dsl()).unwrap(), pt);
+
+        let ck = PrimitiveCall::CheckCode {
+            kind: "test".into(),
+            cmd: Some("cargo test --offline".into()),
+        };
+        assert_eq!(parse_primitive(&ck.to_dsl()).unwrap(), ck);
+    }
+}

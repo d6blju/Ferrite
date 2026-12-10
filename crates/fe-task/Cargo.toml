@@ -1,0 +1,13 @@
+[package]
+name = "fe-task"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fe-proto = { path = "../fe-proto" }
+fe-wal = { path = "../fe-wal" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

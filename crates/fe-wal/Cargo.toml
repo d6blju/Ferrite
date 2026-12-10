@@ -1,0 +1,15 @@
+[package]
+name = "fe-wal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fe-proto = { path = "../fe-proto" }
+serde.workspace = true
+postcard.workspace = true
+crc32fast.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

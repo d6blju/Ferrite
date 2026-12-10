@@ -1,0 +1,14 @@
+[package]
+name = "fe-ctx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fe-dsl = { path = "../fe-dsl" }
+fe-proto = { path = "../fe-proto" }
+fe-wal = { path = "../fe-wal" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
