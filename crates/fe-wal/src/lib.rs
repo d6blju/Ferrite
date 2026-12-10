@@ -384,6 +384,18 @@ pub fn analyze_recovery(entries: &[WalEntry], task_id: &str) -> RecoveryPlan {
             } if tid == task_id => {
                 last_checkpoint = Some((*up_to_seq, snapshot.clone()));
             }
+            WalRecord::ApprovalState {
+                task_id: tid,
+                step_seq,
+                approved,
+                ..
+            } if tid == task_id => {
+                if *approved {
+                    if let Some(step) = open_steps.get_mut(step_seq) {
+                        step.action = RecoveryAction::Retry;
+                    }
+                }
+            }
             WalRecord::TaskFinished {
                 task_id: tid,
                 status,

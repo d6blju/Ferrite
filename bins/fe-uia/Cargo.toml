@@ -1,0 +1,10 @@
+[package]
+name = "fe-uia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fe-win = { path = "../../crates/fe-win" }
+clap.workspace = true
+serde_json.workspace = true

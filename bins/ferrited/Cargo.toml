@@ -18,6 +18,8 @@ fe-devices = { path = "../../crates/fe-devices" }
 fe-ssh = { path = "../../crates/fe-ssh" }
 fe-win = { path = "../../crates/fe-win" }
 fe-sandbox = { path = "../../crates/fe-sandbox" }
+fe-gateway = { path = "../../crates/fe-gateway" }
+fe-browser = { path = "../../crates/fe-browser" }
 clap.workspace = true
 tokio.workspace = true
 sha2.workspace = true

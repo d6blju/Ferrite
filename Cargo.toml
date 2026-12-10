@@ -15,9 +15,12 @@ members = [
     "crates/fe-win",
     "crates/fe-sandbox",
     "crates/fe-vm",
+    "crates/fe-gateway",
+    "crates/fe-browser",
     "bins/ferrited",
     "bins/ferctl",
     "bins/ferrite-init",
+    "bins/fe-uia",
 ]
 
 [workspace.package]

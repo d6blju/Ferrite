@@ -190,6 +190,12 @@ pub enum DaemonRequest {
     GetTimeline {
         task_id: String,
     },
+    ApproveStep {
+        task_id: String,
+        step_seq: u32,
+        approved: bool,
+        approver: String,
+    },
 }
 
 /// IPC response returned by `ferrited` to `ferctl`.
@@ -212,6 +218,11 @@ pub enum DaemonResponse {
     Timeline {
         task_id: String,
         events: Vec<TimelineEvent>,
+    },
+    ApprovalRecorded {
+        task_id: String,
+        step_seq: u32,
+        approved: bool,
     },
     Error {
         code: String,

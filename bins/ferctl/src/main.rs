@@ -66,6 +66,15 @@ enum Command {
     Status { task_id: String },
     /// Show WAL event timeline for a task
     Timeline { task_id: String },
+    /// Approve or reject a waiting R3 step
+    Approve {
+        task_id: String,
+        step_seq: u32,
+        #[arg(long)]
+        reject: bool,
+        #[arg(long, default_value = "cli:admin")]
+        approver: String,
+    },
     /// Manage registered remote devices and encrypted credentials
     Dev {
         #[command(subcommand)]
@@ -256,6 +265,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     for ev in events {
                         println!("[{}] {} {}", ev.seq, ev.kind, ev.detail);
                     }
+                }
+                DaemonResponse::Error { code, message } => {
+                    return Err(format!("{code}: {message}").into());
+                }
+                other => println!("{other:?}"),
+            }
+        }
+        Command::Approve {
+            task_id,
+            step_seq,
+            reject,
+            approver,
+        } => {
+            match send_request(
+                &cli.socket,
+                DaemonRequest::ApproveStep {
+                    task_id,
+                    step_seq,
+                    approved: !reject,
+                    approver,
+                },
+            )
+            .await?
+            {
+                DaemonResponse::ApprovalRecorded {
+                    task_id,
+                    step_seq,
+                    approved,
+                } => {
+                    println!("approval task={task_id} step={step_seq} approved={approved}");
                 }
                 DaemonResponse::Error { code, message } => {
                     return Err(format!("{code}: {message}").into());

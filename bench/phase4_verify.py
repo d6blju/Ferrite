@@ -291,7 +291,7 @@ def test_2_chaos_50_rounds():
         # OR even better: use a command that sleeps 0.5s BEFORE touching marker!
         with open(script, "w") as f:
             f.write(
-                'exec R2 sh -c "sleep 0.6; touch %s"\n'
+                'exec R2 sh -c "sleep 5; touch %s"\n'
                 'done handled uncertain R2 without rerun\n' % marker
             )
 
@@ -301,12 +301,14 @@ def test_2_chaos_50_rounds():
         p1.kill()
         p1.wait()
         lf1.close()
+        subprocess.call(["pkill", "-9", "-f", marker])
 
         p2, lf2 = start_daemon(sock, data, script, os.path.join(rdir, "d2.log"))
         try:
             wait_status(sock, "t-1", ["Completed"])
             tl = subprocess.check_output([FERCTL, "--socket", sock, "timeline", "t-1"]).decode("utf-8", "replace")
             assert "E:UNCERTAIN" in tl, "round %d missing E:UNCERTAIN: %s" % (i, tl)
+            assert tl.count("StepBegin seq=1 ") == 1, "round %d re-ran R2 StepBegin!" % i
             if os.path.exists(marker):
                 r2_executions += 1
         finally:

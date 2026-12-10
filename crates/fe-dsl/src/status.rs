@@ -121,6 +121,17 @@ pub enum PrimitiveCall {
         kind: String,
         cmd: Option<String>,
     },
+    Browse {
+        action: String,
+        target: String,
+        value: Option<String>,
+    },
+    Gui {
+        device: String,
+        action: String,
+        target: String,
+        value: Option<String>,
+    },
     Done {
         summary: String,
     },
@@ -192,6 +203,23 @@ impl PrimitiveCall {
                 Some(c) => format!("check {kind} cmd={c}"),
                 None => format!("check {kind}"),
             },
+            Self::Browse {
+                action,
+                target,
+                value,
+            } => match value {
+                Some(v) => format!("browse {action} {target} val={v}"),
+                None => format!("browse {action} {target}"),
+            },
+            Self::Gui {
+                device,
+                action,
+                target,
+                value,
+            } => match value {
+                Some(v) => format!("gui @{device} {action} {target} val={v}"),
+                None => format!("gui @{device} {action} {target}"),
+            },
             Self::Done { summary } => format!("done {summary}"),
         }
     }
@@ -242,6 +270,18 @@ pub fn parse_primitive(input: &str) -> Result<PrimitiveCall, DslError> {
     if let Some(rest) = line.strip_prefix("check") {
         if rest.starts_with(char::is_whitespace) {
             return parse_check_code(rest.trim(), line);
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("browse") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_browse(rest.trim(), line);
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("gui") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_gui(rest.trim(), line);
         }
     }
 
@@ -553,6 +593,53 @@ fn parse_patch_block(input: &str) -> Result<PrimitiveCall, DslError> {
     })
 }
 
+fn parse_browse(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
+    let (action, tail) =
+        split_first_token(rest).ok_or_else(|| DslError::InvalidPrimitive(full.to_string()))?;
+    let tail = tail.trim();
+    let (target, val_tail) = match split_first_token(tail) {
+        Some((t, vt)) => (t.to_string(), vt.trim()),
+        None => ("current".to_string(), ""),
+    };
+    let value = if val_tail.is_empty() {
+        None
+    } else if let Some(v) = val_tail.strip_prefix("val=") {
+        Some(v.to_string())
+    } else {
+        return Err(DslError::InvalidPrimitive(full.to_string()));
+    };
+    Ok(PrimitiveCall::Browse {
+        action: action.to_string(),
+        target,
+        value,
+    })
+}
+
+fn parse_gui(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
+    let (dev_tok, tail) =
+        split_first_token(rest).ok_or_else(|| DslError::InvalidPrimitive(full.to_string()))?;
+    let device = dev_tok.trim_start_matches('@').to_string();
+    let (action, tail2) = split_first_token(tail.trim())
+        .ok_or_else(|| DslError::InvalidPrimitive(full.to_string()))?;
+    let (target, val_tail) = match split_first_token(tail2.trim()) {
+        Some((t, vt)) => (t.to_string(), vt.trim()),
+        None => ("root".to_string(), ""),
+    };
+    let value = if val_tail.is_empty() {
+        None
+    } else if let Some(v) = val_tail.strip_prefix("val=") {
+        Some(v.to_string())
+    } else {
+        return Err(DslError::InvalidPrimitive(full.to_string()));
+    };
+    Ok(PrimitiveCall::Gui {
+        device,
+        action: action.to_string(),
+        target,
+        value,
+    })
+}
+
 fn split_first_token(s: &str) -> Option<(&str, &str)> {
     let s = s.trim_start();
     if s.is_empty() {
@@ -653,5 +740,20 @@ mod tests {
             cmd: Some("cargo test --offline".into()),
         };
         assert_eq!(parse_primitive(&ck.to_dsl()).unwrap(), ck);
+
+        let br = PrimitiveCall::Browse {
+            action: "type".into(),
+            target: "1".into(),
+            value: Some("alice@example.com".into()),
+        };
+        assert_eq!(parse_primitive(&br.to_dsl()).unwrap(), br);
+
+        let gui = PrimitiveCall::Gui {
+            device: "win215".into(),
+            action: "click".into(),
+            target: "2".into(),
+            value: None,
+        };
+        assert_eq!(parse_primitive(&gui.to_dsl()).unwrap(), gui);
     }
 }

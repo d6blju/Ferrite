@@ -9,6 +9,7 @@ use fe_code::{
     apply_patch, detect_check_command, find_in_workspace, outline_dir, parse_check_output,
     read_code, EditBlock, FileVersionTable,
 };
+use fe_browser::BrowserSession;
 use fe_ctx::{default_system_prefix, ContextManager};
 use fe_devices::{
     format_probe_card, probe_device, ConnMethod, CredentialVault, DeviceEntry, DeviceOs,
@@ -25,11 +26,14 @@ use fe_proto::{
     decode_frame, encode_frame, DaemonRequest, DaemonResponse, RiskLevel, StepOutcome, Target,
     TaskStatus, TimelineEvent, PROTOCOL_VERSION,
 };
-use fe_sandbox::{apply_daemon_self_limit, WorkLayer, DAEMON_DEFAULT_MEM_BYTES};
+use fe_sandbox::{apply_daemon_self_limit, PathGuard, WorkLayer, DAEMON_DEFAULT_MEM_BYTES};
 use fe_ssh::{SshError, SshPool};
 use fe_task::TaskState;
-use fe_wal::{RecoveryAction, WalEntry, WalLog, WalRecord};
-use fe_win::{sanitize_pwsh_output, wrap_pwsh_command, WinError, WinRmClient};
+use fe_wal::{IncompleteStep, RecoveryAction, WalEntry, WalLog, WalRecord};
+use fe_win::{
+    default_windows_dialog_tree, sanitize_pwsh_output, wrap_pwsh_command, UiaSession, WinError,
+    WinRmClient,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
@@ -85,6 +89,7 @@ struct RuntimeState {
     ssh_pool: SshPool,
     winrm: WinRmClient,
     work_layers: HashMap<String, WorkLayer>,
+    uia_sessions: HashMap<String, UiaSession>,
     workspace: PathBuf,
     file_versions: HashMap<String, FileVersionTable>,
     next_task_num: u64,
@@ -167,6 +172,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ssh_pool,
         winrm,
         work_layers: HashMap::new(),
+        uia_sessions: HashMap::new(),
         workspace: cli.workspace.clone(),
         file_versions: HashMap::new(),
         next_task_num,
@@ -432,6 +438,84 @@ async fn process_request(app: &AppContext, req: DaemonRequest) -> DaemonResponse
             let events = build_timeline(&entries, &task_id);
             DaemonResponse::Timeline { task_id, events }
         }
+        DaemonRequest::ApproveStep {
+            task_id,
+            step_seq,
+            approved,
+            approver,
+        } => {
+            let should_resume = {
+                let mut guard = app.state.lock().await;
+                let st = &mut *guard;
+                if !st.tasks.contains_key(&task_id) {
+                    return DaemonResponse::Error {
+                        code: "E:NOT_FOUND".into(),
+                        message: format!("task {task_id} not found"),
+                    };
+                }
+                let _ = st.wal.append(WalRecord::ApprovalState {
+                    task_id: task_id.clone(),
+                    step_seq,
+                    approved,
+                    approver: approver.clone(),
+                });
+
+                if !approved {
+                    if let Some(task) = st.tasks.get_mut(&task_id) {
+                        let _ = task.transition(TaskStatus::Failed);
+                        task.summary = Some(format!("rejected by {approver}"));
+                    }
+                    let _ = st.wal.append(WalRecord::TaskFinished {
+                        task_id: task_id.clone(),
+                        status: TaskStatus::Failed,
+                        summary: format!("rejected by {approver}"),
+                    });
+                    let _ = st.wal.sync();
+                    false
+                } else {
+                    let entries = st.wal.replay().map(|(e, _)| e).unwrap_or_default();
+                    let pending_step = entries.iter().rev().find_map(|e| match &e.record {
+                        WalRecord::StepBegin {
+                            task_id: tid,
+                            step_seq: seq,
+                            target,
+                            cmd,
+                            risk,
+                            idem_key,
+                        } if tid == &task_id && *seq == step_seq => Some(IncompleteStep {
+                            step_seq: *seq,
+                            target: target.clone(),
+                            cmd: cmd.clone(),
+                            risk: *risk,
+                            idem_key: idem_key.clone(),
+                            action: RecoveryAction::Retry,
+                        }),
+                        _ => None,
+                    });
+                    if let Some(task) = st.tasks.get_mut(&task_id) {
+                        let _ = task.transition(TaskStatus::Running);
+                        if let Some(ps) = pending_step {
+                            task.pending_recovery.push(ps);
+                        }
+                    }
+                    true
+                }
+            };
+
+            if should_resume {
+                let app_clone = app.clone();
+                let tid_clone = task_id.clone();
+                tokio::spawn(async move {
+                    drive_task(app_clone, tid_clone, None).await;
+                });
+            }
+
+            DaemonResponse::ApprovalRecorded {
+                task_id,
+                step_seq,
+                approved,
+            }
+        }
     }
 }
 
@@ -505,6 +589,15 @@ fn build_timeline(entries: &[WalEntry], task_id: &str) -> Vec<TimelineEvent> {
                 format!(
                     "seq={step_seq} executed={steps_executed}/{steps_planned} hit_rate={hit_rate_pct}% blocked={blocked_risk:?} {return_line}"
                 ),
+            )),
+            WalRecord::ApprovalState {
+                task_id: tid,
+                step_seq,
+                approved,
+                approver,
+            } if tid == task_id => Some((
+                "ApprovalState",
+                format!("seq={step_seq} approved={approved} approver={approver}"),
             )),
             _ => None,
         };
@@ -735,6 +828,22 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
             }
             PrimitiveCall::CheckCode { kind, cmd } => {
                 execute_check_for_task(&app, &task_id, &kind, cmd.as_deref()).await;
+            }
+            PrimitiveCall::Browse {
+                action,
+                target,
+                value,
+            } => {
+                execute_browse_for_task(&app, &task_id, &action, &target, value.as_deref()).await;
+            }
+            PrimitiveCall::Gui {
+                device,
+                action,
+                target,
+                value,
+            } => {
+                execute_gui_for_task(&app, &task_id, &device, &action, &target, value.as_deref())
+                    .await;
             }
             PrimitiveCall::Done { summary } => {
                 let mut st = app.state.lock().await;
@@ -974,6 +1083,10 @@ async fn fail_task(app: &AppContext, task_id: &str, reason: String) {
 }
 
 async fn execute_local_shell(cmd: &str, timeout_secs: u64) -> (Option<i32>, String, StepOutcome) {
+    if let Err(err) = PathGuard::default().check_command(cmd) {
+        return (Some(1), err.to_string(), StepOutcome::Error);
+    }
+
     let mut command = Command::new("sh");
     command
         .arg("-c")
@@ -1449,6 +1562,14 @@ impl StepRunner for WorkspaceStepRunner {
                 }
             }
 
+            if let Err(err) = PathGuard::default().check_command(cmd) {
+                return StepRunOutput {
+                    rc: Some(1),
+                    output: err.to_string(),
+                    timed_out: false,
+                };
+            }
+
             self.fallback.run(target, cmd, timeout).await
         })
     }
@@ -1778,4 +1899,123 @@ async fn execute_remote_step(
         )
     });
     (Some(1), msg, outcome, None)
+}
+
+async fn execute_browse_for_task(
+    app: &AppContext,
+    task_id: &str,
+    action: &str,
+    target: &str,
+    value: Option<&str>,
+) {
+    let (step_seq, state_path) = {
+        let mut guard = app.state.lock().await;
+        let st = &mut *guard;
+        let Some(task) = st.tasks.get_mut(task_id) else {
+            return;
+        };
+        let step_seq = task.allocate_step_seq();
+        let _ = st.wal.append(WalRecord::StepBegin {
+            task_id: task_id.to_string(),
+            step_seq,
+            target: Target::Local,
+            cmd: format!("browse {action} {target}"),
+            risk: RiskLevel::R0,
+            idem_key: format!("{task_id}:{step_seq}"),
+        });
+        (step_seq, st.data_dir.join("browser_state.json"))
+    };
+
+    let res = match BrowserSession::open_store(&state_path) {
+        Err(e) => Err(e.to_string()),
+        Ok(mut sess) => match action {
+            "open" => sess.open_url(target).await.map_err(|e| e.to_string()),
+            "type" => sess
+                .type_text(target, value.unwrap_or(""))
+                .map_err(|e| e.to_string()),
+            "select" => sess
+                .select_option(target, value.unwrap_or(""))
+                .map_err(|e| e.to_string()),
+            "click" => sess.click(target).map_err(|e| e.to_string()),
+            "dump" => Ok(sess.dump()),
+            other => Err(format!("E:UNSUPPORTED_BROWSE_ACTION {other}")),
+        },
+    };
+
+    let (rc, digest, outcome) = match res {
+        Ok(text) => (Some(0), text, StepOutcome::Ok),
+        Err(e) => (Some(1), e, StepOutcome::Error),
+    };
+
+    let mut guard = app.state.lock().await;
+    let st = &mut *guard;
+    let _ = st.wal.append(WalRecord::StepEnd {
+        task_id: task_id.to_string(),
+        step_seq,
+        rc,
+        handle: None,
+        digest: digest.clone(),
+        outcome,
+    });
+    let max_tok = st.max_event_tokens;
+    if let Some(ctx) = st.contexts.get_mut(task_id) {
+        ctx.append_event(format_step_event(step_seq, outcome, rc, None, &digest));
+        fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+    }
+}
+
+async fn execute_gui_for_task(
+    app: &AppContext,
+    task_id: &str,
+    device: &str,
+    action: &str,
+    target: &str,
+    value: Option<&str>,
+) {
+    let mut guard = app.state.lock().await;
+    let st = &mut *guard;
+    let Some(task) = st.tasks.get_mut(task_id) else {
+        return;
+    };
+    let step_seq = task.allocate_step_seq();
+    let _ = st.wal.append(WalRecord::StepBegin {
+        task_id: task_id.to_string(),
+        step_seq,
+        target: Target::Device(device.to_string()),
+        cmd: format!("gui @{device} {action} {target}"),
+        risk: RiskLevel::R1,
+        idem_key: format!("{task_id}:{step_seq}"),
+    });
+
+    let sess_key = format!("{task_id}:{device}");
+    let sess = st
+        .uia_sessions
+        .entry(sess_key)
+        .or_insert_with(|| UiaSession::from_tree(&default_windows_dialog_tree()));
+
+    let res = match action {
+        "dump" => Ok(sess.dump()),
+        "type" => sess.type_text(target, value.unwrap_or("")),
+        "click" => sess.click(target),
+        other => Err(format!("E:UNSUPPORTED_GUI_ACTION {other}")),
+    };
+
+    let (rc, digest, outcome) = match res {
+        Ok(text) => (Some(0), text, StepOutcome::Ok),
+        Err(e) => (Some(1), e, StepOutcome::Error),
+    };
+
+    let _ = st.wal.append(WalRecord::StepEnd {
+        task_id: task_id.to_string(),
+        step_seq,
+        rc,
+        handle: None,
+        digest: digest.clone(),
+        outcome,
+    });
+    let max_tok = st.max_event_tokens;
+    if let Some(ctx) = st.contexts.get_mut(task_id) {
+        ctx.append_event(format_step_event(step_seq, outcome, rc, None, &digest));
+        fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+    }
 }
