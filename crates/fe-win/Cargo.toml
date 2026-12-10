@@ -1,0 +1,12 @@
+[package]
+name = "fe-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fe-proto = { path = "../fe-proto" }
+reqwest.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

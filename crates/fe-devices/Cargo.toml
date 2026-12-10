@@ -1,0 +1,18 @@
+[package]
+name = "fe-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fe-proto = { path = "../fe-proto" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chacha20poly1305.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -2,8 +2,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use fe_devices::{
+    format_probe_card, probe_device, ConnMethod, CredentialVault, DeviceEntry, DeviceOs,
+    DeviceRegistry, RegisterScope, SecretCredential,
+};
 use fe_proto::{
-    decode_frame, encode_frame, DaemonRequest, DaemonResponse, PersistPolicy, TaskStatus,
+    decode_frame, encode_frame, DaemonRequest, DaemonResponse, PersistPolicy, RiskLevel, TaskStatus,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -31,6 +35,12 @@ struct Cli {
     #[arg(long, default_value = "/tmp/ferrite.sock")]
     socket: PathBuf,
 
+    #[arg(long, default_value = "/tmp/ferrite-data")]
+    data_dir: PathBuf,
+
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+
     #[command(subcommand)]
     cmd: Command,
 }
@@ -51,6 +61,44 @@ enum Command {
     Status { task_id: String },
     /// Show WAL event timeline for a task
     Timeline { task_id: String },
+    /// Manage registered remote devices and encrypted credentials
+    Dev {
+        #[command(subcommand)]
+        sub: DevCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DevCmd {
+    /// List registered devices
+    List,
+    /// Register a remote device
+    Add {
+        alias: String,
+        addr: String,
+        #[arg(long, default_value = "linux")]
+        os: String,
+        #[arg(long, default_value = "root")]
+        user: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long, default_value = "ssh")]
+        method: String,
+        #[arg(long)]
+        shell: Option<String>,
+        #[arg(long, default_value = "R0")]
+        risk: String,
+        #[arg(long)]
+        project: bool,
+    },
+    /// Add a secondary alias to an existing device
+    Alias { existing: String, new_alias: String },
+    /// Probe ports on a target address
+    Probe { addr: String },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -165,6 +213,124 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return Err(format!("{code}: {message}").into());
                 }
                 other => println!("{other:?}"),
+            }
+        }
+        Command::Dev { sub } => {
+            let global_path = cli.data_dir.join("devices.toml");
+            let project_path = cli.workspace.join(".ferrite/devices.toml");
+            let mut reg = DeviceRegistry::load(&global_path, Some(&project_path))?;
+
+            match sub {
+                DevCmd::List => {
+                    for (name, dev) in reg.list_devices() {
+                        let methods = dev
+                            .method
+                            .iter()
+                            .map(|m| m.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        println!(
+                            "@{name} addr={} os={} user={} method=[{methods}] risk={} aliases={:?}",
+                            dev.addr,
+                            dev.os.as_str(),
+                            dev.user,
+                            dev.risk,
+                            dev.aliases
+                        );
+                    }
+                }
+                DevCmd::Add {
+                    alias,
+                    addr,
+                    os,
+                    user,
+                    port,
+                    key,
+                    password,
+                    method,
+                    shell,
+                    risk,
+                    project,
+                } => {
+                    let dev_os = match os.to_ascii_lowercase().as_str() {
+                        "windows" | "win" => DeviceOs::Windows,
+                        "macos" | "mac" => DeviceOs::MacOs,
+                        _ => DeviceOs::Linux,
+                    };
+                    let methods: Vec<ConnMethod> = method
+                        .split(',')
+                        .filter_map(|m| match m.trim().to_ascii_lowercase().as_str() {
+                            "ssh" => Some(ConnMethod::Ssh),
+                            "winrm" => Some(ConnMethod::WinRm),
+                            "rdp" => Some(ConnMethod::Rdp),
+                            _ => None,
+                        })
+                        .collect();
+                    let risk_lvl = RiskLevel::parse_str(&risk).unwrap_or(RiskLevel::R0);
+                    let default_shell = if dev_os == DeviceOs::Windows {
+                        "pwsh".to_string()
+                    } else {
+                        "sh".to_string()
+                    };
+
+                    let has_secret = key.is_some() || password.is_some();
+                    let cred_ref = if has_secret && !project {
+                        let mut vault = CredentialVault::open(&cli.data_dir)?;
+                        let cred_id = format!("vault:{alias}");
+                        vault.set(
+                            &cred_id,
+                            SecretCredential {
+                                password,
+                                private_key_path: key.map(|p| p.to_string_lossy().into_owned()),
+                                passphrase: None,
+                            },
+                        )?;
+                        Some(cred_id)
+                    } else {
+                        None
+                    };
+
+                    let scope = if project {
+                        RegisterScope::Project
+                    } else {
+                        RegisterScope::Global
+                    };
+                    reg.add_device(
+                        scope,
+                        &alias,
+                        DeviceEntry {
+                            addr,
+                            os: dev_os,
+                            method: if methods.is_empty() {
+                                vec![ConnMethod::Ssh]
+                            } else {
+                                methods
+                            },
+                            user,
+                            port,
+                            shell: shell.unwrap_or(default_shell),
+                            cred: cred_ref,
+                            jump: None,
+                            rdp: None,
+                            probed: None,
+                            risk: risk_lvl,
+                            aliases: Vec::new(),
+                        },
+                    )?;
+                    println!("registered device @{alias}");
+                }
+                DevCmd::Alias {
+                    existing,
+                    new_alias,
+                } => {
+                    reg.add_alias(&existing, &new_alias)?;
+                    println!("added alias @{new_alias} -> @{existing}");
+                }
+                DevCmd::Probe { addr } => {
+                    let report =
+                        probe_device(&addr, &reg, Duration::from_millis(1500)).await;
+                    println!("{}", format_probe_card(&report));
+                }
             }
         }
     }

@@ -1,0 +1,12 @@
+[package]
+name = "fe-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fe-proto = { path = "../fe-proto" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

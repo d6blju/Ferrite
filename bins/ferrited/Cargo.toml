@@ -14,6 +14,10 @@ fe-task = { path = "../../crates/fe-task" }
 fe-llm = { path = "../../crates/fe-llm" }
 fe-exec = { path = "../../crates/fe-exec" }
 fe-code = { path = "../../crates/fe-code" }
+fe-devices = { path = "../../crates/fe-devices" }
+fe-ssh = { path = "../../crates/fe-ssh" }
+fe-win = { path = "../../crates/fe-win" }
+fe-sandbox = { path = "../../crates/fe-sandbox" }
 clap.workspace = true
 tokio.workspace = true
 sha2.workspace = true

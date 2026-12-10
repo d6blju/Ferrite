@@ -10,6 +10,10 @@ use fe_code::{
     read_code, EditBlock, FileVersionTable,
 };
 use fe_ctx::{default_system_prefix, ContextManager};
+use fe_devices::{
+    format_probe_card, probe_device, ConnMethod, CredentialVault, DeviceEntry, DeviceOs,
+    DeviceRegistry, SecretCredential,
+};
 use fe_dsl::{parse_primitive, BatchProgram, PrimitiveCall, ReturnReason};
 use fe_exec::{
     finalize_batch_return, BatchExecutor, BoxFuture, LocalShellRunner, PlaybookStore,
@@ -21,8 +25,11 @@ use fe_proto::{
     decode_frame, encode_frame, DaemonRequest, DaemonResponse, RiskLevel, StepOutcome, Target,
     TaskStatus, TimelineEvent, PROTOCOL_VERSION,
 };
+use fe_sandbox::{apply_daemon_self_limit, WorkLayer, DAEMON_DEFAULT_MEM_BYTES};
+use fe_ssh::{SshError, SshPool};
 use fe_task::TaskState;
 use fe_wal::{RecoveryAction, WalEntry, WalLog, WalRecord};
+use fe_win::{sanitize_pwsh_output, wrap_pwsh_command, WinError, WinRmClient};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
@@ -67,12 +74,17 @@ struct Cli {
 }
 
 struct RuntimeState {
+    data_dir: PathBuf,
     wal: WalLog,
     pool: HandlePool,
     tasks: HashMap<String, TaskState>,
     contexts: HashMap<String, ContextManager>,
     classifier: SafetyClassifier,
     playbooks: PlaybookStore,
+    devices: DeviceRegistry,
+    ssh_pool: SshPool,
+    winrm: WinRmClient,
+    work_layers: HashMap<String, WorkLayer>,
     workspace: PathBuf,
     file_versions: HashMap<String, FileVersionTable>,
     next_task_num: u64,
@@ -97,14 +109,22 @@ async fn main() {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
+    let _daemon_cg = apply_daemon_self_limit(DAEMON_DEFAULT_MEM_BYTES);
+
     std::fs::create_dir_all(&cli.data_dir)?;
     let wal_path = cli.data_dir.join("ferrite.wal");
     let handles_dir = cli.data_dir.join("handles");
     let playbooks_path = cli.data_dir.join("playbooks.json");
+    let global_devices = cli.data_dir.join("devices.toml");
+    let project_devices = cli.workspace.join(".ferrite/devices.toml");
+    let ssh_mux_dir = cli.data_dir.join("ssh-mux");
 
     let mut wal = WalLog::open(&wal_path)?;
     let pool = HandlePool::open(&handles_dir)?;
     let playbooks = PlaybookStore::open(&playbooks_path)?;
+    let devices = DeviceRegistry::load(&global_devices, Some(&project_devices))?;
+    let ssh_pool = SshPool::new(&ssh_mux_dir)?;
+    let winrm = WinRmClient::new();
     let classifier = SafetyClassifier::new();
     let (entries, replay_stats) = wal.replay()?;
 
@@ -129,13 +149,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
 
+    let dev_summary = devices.summary_lines();
+    let mut contexts = contexts;
+    for ctx in contexts.values_mut() {
+        ctx.checkpoint_mut().devices = dev_summary.clone();
+    }
+
     let state = Arc::new(Mutex::new(RuntimeState {
+        data_dir: cli.data_dir.clone(),
         wal,
         pool,
         tasks,
         contexts,
         classifier,
         playbooks,
+        devices,
+        ssh_pool,
+        winrm,
+        work_layers: HashMap::new(),
         workspace: cli.workspace.clone(),
         file_versions: HashMap::new(),
         next_task_num,
@@ -337,7 +368,7 @@ async fn process_request(app: &AppContext, req: DaemonRequest) -> DaemonResponse
             version: PROTOCOL_VERSION,
             pid: std::process::id(),
         },
-        DaemonRequest::SubmitTask { goal, persist: _ } => {
+        DaemonRequest::SubmitTask { goal, persist } => {
             let task_id = {
                 let mut st = app.state.lock().await;
                 let task_id = format!("t-{}", st.next_task_num);
@@ -355,7 +386,12 @@ async fn process_request(app: &AppContext, req: DaemonRequest) -> DaemonResponse
 
                 let mut task = TaskState::new(&task_id, &goal);
                 let _ = task.transition(TaskStatus::Running);
-                let ctx = ContextManager::new(default_system_prefix(), &goal);
+                let mut ctx = ContextManager::new(default_system_prefix(), &goal);
+                let _ = st.devices.reload();
+                ctx.checkpoint_mut().devices = st.devices.summary_lines();
+                if let Ok(wl) = WorkLayer::prepare(&st.data_dir, &task_id, persist) {
+                    st.work_layers.insert(task_id.clone(), wl);
+                }
                 st.tasks.insert(task_id.clone(), task);
                 st.contexts.insert(task_id.clone(), ctx);
                 task_id
@@ -529,15 +565,36 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                 }
             }
             RecoveryAction::ProbeUncertain => {
+                let probe_detail = match &inc.target {
+                    Target::Device(alias) => {
+                        let (devices_snap, addr_opt) = {
+                            let mut st = app.state.lock().await;
+                            let _ = st.devices.reload();
+                            let addr = st.devices.resolve(alias).map(|(_, e)| e.addr.clone());
+                            (st.devices.clone(), addr)
+                        };
+                        let probe_addr = addr_opt.unwrap_or_else(|| alias.clone());
+                        let report =
+                            probe_device(&probe_addr, &devices_snap, Duration::from_millis(800))
+                                .await;
+                        format!(
+                            "E:UNCERTAIN (R2 step state unknown after crash; probed {} ports={:?})",
+                            report.addr, report.open_ports
+                        )
+                    }
+                    Target::Local => {
+                        "E:UNCERTAIN (R2 step state unknown after crash)".to_string()
+                    }
+                };
+
                 let mut guard = app.state.lock().await;
                 let st = &mut *guard;
-                let digest = "E:UNCERTAIN (R2 step state unknown after crash)".to_string();
                 let _ = st.wal.append(WalRecord::StepEnd {
                     task_id: task_id.clone(),
                     step_seq: inc.step_seq,
                     rc: None,
                     handle: None,
-                    digest: digest.clone(),
+                    digest: probe_detail.clone(),
                     outcome: StepOutcome::Uncertain,
                 });
                 let max_tok = st.max_event_tokens;
@@ -547,7 +604,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                         StepOutcome::Uncertain,
                         None,
                         None,
-                        &digest,
+                        &probe_detail,
                     ));
                     fold_if_needed(&mut st.wal, ctx, &task_id, max_tok);
                 }
@@ -681,6 +738,9 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
             }
             PrimitiveCall::Done { summary } => {
                 let mut st = app.state.lock().await;
+                if let Some(wl) = st.work_layers.remove(&task_id) {
+                    let _ = wl.cleanup();
+                }
                 if let Some(task) = st.tasks.get_mut(&task_id) {
                     let _ = task.transition(TaskStatus::Completed);
                     task.summary = Some(summary.clone());
@@ -778,13 +838,14 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     (step_seq, st.cmd_timeout_secs)
                 };
 
-                let (rc, raw_out, outcome) = match target {
-                    Target::Local => execute_local_shell(&cmd, cmd_timeout).await,
-                    Target::Device(alias) => (
-                        Some(1),
-                        format!("remote target @{alias} not configured in Phase 1"),
-                        StepOutcome::Error,
-                    ),
+                let (rc, raw_out, outcome, suspend_summary) = match target {
+                    Target::Local => {
+                        let (rc, out, outcome) = execute_local_shell(&cmd, cmd_timeout).await;
+                        (rc, out, outcome, None)
+                    }
+                    Target::Device(alias) => {
+                        execute_remote_step(&app, &alias, &cmd, risk, false).await
+                    }
                 };
 
                 let mut guard = app.state.lock().await;
@@ -798,6 +859,32 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     digest: digest.clone(),
                     outcome,
                 });
+                if let Some(summary) = suspend_summary {
+                    if let Some(task) = st.tasks.get_mut(&task_id) {
+                        let _ = task.transition(TaskStatus::WaitingApproval);
+                        task.summary = Some(summary);
+                    }
+                    return;
+                }
+                if outcome == StepOutcome::Oom {
+                    let poisoned_err = st
+                        .tasks
+                        .get_mut(&task_id)
+                        .and_then(|task| task.record_crash_or_oom(&cmd, step_seq).err());
+                    if let Some(err) = poisoned_err {
+                        let code = err.to_string();
+                        if let Some(task) = st.tasks.get_mut(&task_id) {
+                            task.summary = Some(code.clone());
+                        }
+                        let _ = st.wal.append(WalRecord::TaskFinished {
+                            task_id: task_id.clone(),
+                            status: TaskStatus::Poisoned,
+                            summary: code,
+                        });
+                        let _ = st.wal.sync();
+                        return;
+                    }
+                }
                 let max_tok = st.max_event_tokens;
                 if let Some(ctx) = st.contexts.get_mut(&task_id) {
                     ctx.append_event(format_step_event(
@@ -1309,6 +1396,16 @@ impl StepRunner for WorkspaceStepRunner {
         timeout: Duration,
     ) -> BoxFuture<'a, StepRunOutput> {
         Box::pin(async move {
+            if let Some(alias) = target {
+                let (rc, output, _outcome, _suspend) =
+                    execute_remote_step(&self.app, alias, cmd, RiskLevel::R0, true).await;
+                return StepRunOutput {
+                    rc,
+                    output,
+                    timed_out: false,
+                };
+            }
+
             if target.is_none()
                 && (cmd.starts_with("outline ")
                     || cmd.starts_with("read ")
@@ -1531,4 +1628,154 @@ async fn run_shell_in_dir(
         },
         Err(e) => (false, format!("spawn failed: {e}"), false),
     }
+}
+
+async fn execute_remote_step(
+    app: &AppContext,
+    alias: &str,
+    cmd: &str,
+    declared_risk: RiskLevel,
+    in_batch: bool,
+) -> (Option<i32>, String, StepOutcome, Option<String>) {
+    let (devices_snap, resolved, cred, ssh_pool, winrm) = {
+        let mut st = app.state.lock().await;
+        let _ = st.devices.reload();
+        let entry_opt: Option<DeviceEntry> =
+            st.devices.resolve(alias).map(|(_, e)| e.clone());
+        let cred_opt: Option<SecretCredential> = entry_opt
+            .as_ref()
+            .and_then(|e| e.cred.as_deref())
+            .and_then(|cred_ref| {
+                CredentialVault::open(&st.data_dir)
+                    .ok()
+                    .and_then(|v| v.get(cred_ref).cloned())
+            });
+        (
+            st.devices.clone(),
+            entry_opt,
+            cred_opt,
+            st.ssh_pool.clone(),
+            st.winrm.clone(),
+        )
+    };
+
+    let Some(entry) = resolved else {
+        let addr = alias.trim_start_matches('@');
+        let report = probe_device(addr, &devices_snap, Duration::from_millis(1200)).await;
+        let card = format_probe_card(&report);
+        return (Some(1), card.clone(), StepOutcome::Error, Some(card));
+    };
+
+    let effective_risk = declared_risk.max(entry.risk);
+    if in_batch && effective_risk >= RiskLevel::R2 {
+        return (
+            Some(1),
+            format!("E:DEVICE_RISK_{effective_risk} @{alias}"),
+            StepOutcome::Error,
+            None,
+        );
+    }
+    if effective_risk >= RiskLevel::R3 {
+        let msg = format!("awaiting approval for R3 command on @{alias}: {cmd}");
+        return (Some(1), msg.clone(), StepOutcome::Error, Some(msg));
+    }
+
+    let is_windows = entry.os == DeviceOs::Windows || entry.shell == "pwsh";
+    let mut last_err: Option<(String, StepOutcome)> = None;
+
+    for method in &entry.method {
+        match method {
+            ConnMethod::Ssh => {
+                let port = entry.port.unwrap_or(22);
+                let run_cmd = if is_windows {
+                    wrap_pwsh_command(cmd)
+                } else {
+                    cmd.to_string()
+                };
+                match ssh_pool
+                    .run(
+                        &entry.addr,
+                        port,
+                        &entry.user,
+                        cred.as_ref(),
+                        entry.jump.as_deref(),
+                        &run_cmd,
+                        !is_windows,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        let out = if is_windows {
+                            sanitize_pwsh_output(&res.output)
+                        } else {
+                            res.output
+                        };
+                        let outcome = if res.rc == Some(0) {
+                            StepOutcome::Ok
+                        } else {
+                            StepOutcome::Error
+                        };
+                        return (res.rc, out, outcome, None);
+                    }
+                    Err(ref e @ SshError::IdleTimeout { .. }) => {
+                        last_err = Some((e.to_string(), StepOutcome::IdleTimeout));
+                    }
+                    Err(ref e @ SshError::ConnectTimeout { .. }) => {
+                        last_err = Some((e.to_string(), StepOutcome::Timeout));
+                    }
+                    Err(e) => {
+                        last_err = Some((e.to_string(), StepOutcome::Error));
+                    }
+                }
+            }
+            ConnMethod::WinRm => {
+                let port = entry.port.unwrap_or(5985);
+                let endpoint = format!("http://{}:{}/wsman", entry.addr, port);
+                let run_cmd = if is_windows {
+                    wrap_pwsh_command(cmd)
+                } else {
+                    cmd.to_string()
+                };
+                let pw = cred.as_ref().and_then(|c| c.password.as_deref());
+                match winrm.execute(&endpoint, &entry.user, pw, &run_cmd).await {
+                    Ok(res) => {
+                        let out = if is_windows {
+                            sanitize_pwsh_output(&res.output)
+                        } else {
+                            res.output
+                        };
+                        let outcome = if res.rc == Some(0) {
+                            StepOutcome::Ok
+                        } else {
+                            StepOutcome::Error
+                        };
+                        return (res.rc, out, outcome, None);
+                    }
+                    Err(ref e @ WinError::IdleTimeout { .. }) => {
+                        last_err = Some((e.to_string(), StepOutcome::IdleTimeout));
+                    }
+                    Err(ref e @ WinError::ConnectTimeout { .. }) => {
+                        last_err = Some((e.to_string(), StepOutcome::Timeout));
+                    }
+                    Err(e) => {
+                        last_err = Some((e.to_string(), StepOutcome::Error));
+                    }
+                }
+            }
+            ConnMethod::Rdp => {
+                last_err = Some((
+                    "E:RDP_UNSUPPORTED_BEFORE_P6".to_string(),
+                    StepOutcome::Error,
+                ));
+            }
+        }
+    }
+
+    let (msg, outcome) = last_err.unwrap_or_else(|| {
+        (
+            format!("no usable connection method for @{alias}"),
+            StepOutcome::Error,
+        )
+    });
+    (Some(1), msg, outcome, None)
 }
