@@ -2,7 +2,7 @@
 
 本台账汇总了 `ferrite_dev_plan.md` 第十二节各阶段（P0–P6）的当前验收状态、已运行的本地/远端单测、真实模型基准（`deepseek-flash`）演化记录，以及仓库外报告与远端回放证据索引。
 
-> 基线提交对照：`e7ff581`（Phase 1–6 核心实现与 mock 验收脚本）+ 当前工作区未提交/待收口的 P2/P3 真实模型适配修复（DSML 解析、多行 Python 检查、`<tool_result>` 拦截、独立 `read @keep`、读取摘要与文件版本表、独立 `patch` 约束、OpenAI/DeepSeek 消息边界缓存及 `prompt_cache_hit_tokens` 解析）。
+> 基线提交对照：`e7ff581`（Phase 1–6 核心实现与 mock 验收脚本）-> `e42a142`（P2/P3 真实模型适配修复、基准脚本与台账收口）+ 本轮前缀压缩与 `SafetyClassifier` 配对 `for` 循环 R0 支持优化（见第 2.1 节最新实测构建）。
 
 ---
 
@@ -22,14 +22,17 @@
 
 ## 2. 编译、单元测试与回放留存索引
 
-### 2.1 Rust Workspace 单测
-- 最近一次远端 Linux（`10.0.0.137`）全量测试：**77 passed, 0 failed**（`cargo test --workspace`）。
-- 近期新增单测覆盖（位于本地代码，待下次 Linux 构建一起复跑）：
-  - `bins/ferrited/src/main.rs`：`source_path_lookup`、`standalone_read_ignores_only_a_separate_trailing_keep`、`tool_result_markup_is_never_an_action`、`repeat_limit_uses_consecutive_parsed_actions`、`normalize_llm_reply_strips_optional_fences`。
-  - `bins/ferrited/src/deepseek_dsml.rs`：DeepSeek DSML 单调用解码与非法双补丁/多调用拒绝。
-  - `bins/ferrited/src/python_check.rs`：多行 `python3 -c` 脚本路由至 `check test` 及引号/R2/远程拦截校验。
-  - `crates/fe-exec/src/executor.rs`：`exec_wrapper_preserves_batch_safety_and_output`。
-  - `crates/fe-llm/src/lib.rs`：`openai_payload_appends_to_the_previous_request_until_a_fold`、`openai_usage_parses_deepseek_prompt_cache_hit_tokens`。
+### 2.1 Rust Workspace 单测与最新优化构建
+- 最新远端 Linux（`10.0.0.137:/tmp/ferrite-p0.ZyGeqS/fixed-src`）全量编译测试（`cargo test --workspace && cargo build --bins`）：**77 passed, 0 failed, 0 ignored**（36 个测试套件全部退出码 0）。
+- 本轮新增优化与覆盖验证：
+  - `crates/fe-ctx/src/lib.rs`：`default_system_prefix()` 压缩至 **1,796 字节（约 449 est. tokens，较 ~900 tokens 降幅 ~50%）**，保留全部 DSL 与编码/运维行为约束，待复跑真实模型基准验证输入 Token 降幅。
+  - `crates/fe-exec/src/classify.rs`：新增配对 `for <ident> in <items>; do <body...>; done` 循环 R0 安全识别（循环体和命令替换仍按原最高风险等级判定，孤立 `done`/未配对循环仍为 R2），解决 `ops_07_release_mismatch` 的 R2 误拦截。
+  - 既有近期单测同步通过：
+    - `bins/ferrited/src/main.rs`：`source_path_lookup`、`standalone_read_ignores_only_a_separate_trailing_keep`、`tool_result_markup_is_never_an_action`、`repeat_limit_uses_consecutive_parsed_actions`、`normalize_llm_reply_strips_optional_fences`。
+    - `bins/ferrited/src/deepseek_dsml.rs`：DeepSeek DSML 单调用解码与非法双补丁/多调用拒绝。
+    - `bins/ferrited/src/python_check.rs`：多行 `python3 -c` 脚本路由至 `check test` 及引号/R2/远程拦截校验。
+    - `crates/fe-exec/src/executor.rs`：`exec_wrapper_preserves_batch_safety_and_output`。
+    - `crates/fe-llm/src/lib.rs`：`openai_payload_appends_to_the_previous_request_until_a_fold`、`openai_usage_parses_deepseek_prompt_cache_hit_tokens`。
 
 ### 2.2 远端回放与故障定位日志（`10.0.0.137`）
 - 远端留存目录：`10.0.0.137:/tmp/ferrite-p0.ZyGeqS`
@@ -37,7 +40,7 @@
   1. **R2 批拦截回放**：验证批程序内遇到 R2 命令（或未识别命令默认 R2）时立即返回 `BR:R:risk_R2@...` 且不执行该步。
   2. **重复动作终止回放**（`E:REPEATED_ACTION`）：`--repeat-limit 3` 连续相同规范化动作达到阈值后安全终止而非死循环。
   3. **对照组整文件读取核验**：确认对照组在 `ops_01_nginx_502` 等任务中通过 `read_file` / shell 触发的完整读取体积与计费口径。
-  4. **非法双补丁批次拦截回放**：验证模型在同一轮批内塞入多个 `patch` 块时被 `fe-dsl` / `ferrited` 拒绝并要求单文件独立 `patch`。
+  4. **非法双补丁批次拦截与 4 轮独立补丁回放**（`standalone_patch_probe.py`）：最新构建上 `INVALID BATCH REPLAY` 通过（双补丁批不执行步骤并在下一轮提示独立补丁+末次检查规则）；4 轮独立 `patch` + 最终 `check` 回放全流程通过且零 `E:CHECK_FAILED`（仅历史脚本第 63–64 行对压缩前系统前缀原文字面量的断言与压缩后前缀不一致）。
 
 ---
 

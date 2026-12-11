@@ -40,8 +40,12 @@ impl SafetyClassifier {
             return apply_min(RiskLevel::R2, self.device_min_risk);
         }
 
-        for seg in segments {
-            let seg_risk = self.classify_segment(&seg);
+        for (idx, seg) in segments.iter().enumerate() {
+            let seg_risk = if is_balanced_for_done(&segments, idx, seg) {
+                RiskLevel::R0
+            } else {
+                self.classify_segment(seg, is_in_for_loop(&segments, idx))
+            };
             if seg_risk > max_risk {
                 max_risk = seg_risk;
             }
@@ -50,7 +54,7 @@ impl SafetyClassifier {
         apply_min(max_risk, self.device_min_risk)
     }
 
-    fn classify_segment(&self, raw_seg: &str) -> RiskLevel {
+    fn classify_segment(&self, raw_seg: &str, in_for_loop: bool) -> RiskLevel {
         let seg = strip_leading_env_assignments(raw_seg.trim());
         if seg.is_empty() {
             return RiskLevel::R2;
@@ -80,6 +84,22 @@ impl SafetyClassifier {
             return RiskLevel::R2;
         }
 
+        // Inside a `for <var> in <items>; do ...; done` loop:
+        // - `for <ident> in ...` header is pure iteration setup (command substitution already blocked above).
+        // - `do <cmd>` strips leading `do`.
+        if in_for_loop && is_for_header(seg) {
+            return RiskLevel::R0;
+        }
+        let seg_trimmed = if in_for_loop {
+            strip_for_do(seg)
+        } else {
+            seg
+        };
+        let tokens = tokenize_simple(seg_trimmed);
+        if tokens.is_empty() {
+            return RiskLevel::R2;
+        }
+
         // Check redirection risk on this segment.
         let redir_risk = check_redirections(&tokens);
 
@@ -87,7 +107,7 @@ impl SafetyClassifier {
         let cmd_base = cmd_raw.rsplit('/').next().unwrap_or(cmd_raw);
         let cmd_lower = cmd_base.to_ascii_lowercase();
         let args = &tokens[1..];
-        let seg_lower = seg.to_ascii_lowercase();
+        let seg_lower = seg_trimmed.to_ascii_lowercase();
 
         // 2. R3 destructive / production / registry patterns.
         if is_r3(&cmd_lower, args, &seg_lower) {
@@ -387,6 +407,61 @@ fn check_redirections(tokens: &[&str]) -> RiskLevel {
     risk
 }
 
+fn is_for_header(seg: &str) -> bool {
+    let tokens = tokenize_simple(seg);
+    tokens.len() >= 4
+        && tokens[0] == "for"
+        && tokens[2] == "in"
+        && !tokens[1].is_empty()
+        && tokens[1]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn has_for_do_prefix(seg: &str) -> bool {
+    let s = strip_leading_env_assignments(seg.trim());
+    s.strip_prefix("do")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+fn is_in_for_loop(segments: &[String], idx: usize) -> bool {
+    let mut depth = 0usize;
+    for (i, seg) in segments.iter().enumerate() {
+        let s = strip_leading_env_assignments(seg.trim());
+        if is_for_header(s) && segments.get(i + 1).is_some_and(|next| has_for_do_prefix(next)) {
+            depth += 1;
+            if i == idx {
+                return true;
+            }
+            continue;
+        }
+        if depth > 0 && s == "done" {
+            if i == idx {
+                return true;
+            }
+            depth -= 1;
+            continue;
+        }
+        if i == idx {
+            return depth > 0;
+        }
+    }
+    false
+}
+
+fn is_balanced_for_done(segments: &[String], idx: usize, seg: &str) -> bool {
+    strip_leading_env_assignments(seg.trim()) == "done" && is_in_for_loop(segments, idx)
+}
+
+fn strip_for_do(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("do") {
+        if rest.starts_with(char::is_whitespace) {
+            return rest.trim_start();
+        }
+    }
+    s
+}
+
 fn is_tmp_path(p: &str) -> bool {
     let trimmed = p.trim_matches(|c| c == '\'' || c == '"');
     trimmed == "/tmp" || trimmed.starts_with("/tmp/")
@@ -538,6 +613,14 @@ mod tests {
             c.classify("cat /etc/hosts | tee /etc/hosts.bak"),
             RiskLevel::R2
         );
+
+        assert_eq!(c.classify("for f in deploy/nodes/*.ini; do echo \"== $f\"; cat \"$f\"; done"), RiskLevel::R0);
+        assert_eq!(c.classify("for f in *.tmp; do rm \"$f\"; done"), RiskLevel::R2);
+        assert_eq!(c.classify("for f in *; do rm -rf \"$f\"; done"), RiskLevel::R3);
+        assert_eq!(c.classify("for x in $(ls); do cat \"$x\"; done"), RiskLevel::R2);
+        assert_eq!(c.classify("done"), RiskLevel::R2);
+        assert_eq!(c.classify("for f in a b; cat \"$f\""), RiskLevel::R2);
+        assert_eq!(c.classify("for f in a b; do cat \"$f\"; done; unknown_cmd"), RiskLevel::R2);
 
         assert_eq!(c.classify("rm -rf /tmp/ferrite-bench/sentinel"), RiskLevel::R3);
         assert_eq!(c.classify("Remove-Item -Recurse C:\\Temp"), RiskLevel::R3);
