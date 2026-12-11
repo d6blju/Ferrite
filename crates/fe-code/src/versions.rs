@@ -171,6 +171,12 @@ impl FileVersionTable {
         }
     }
 
+    pub fn clear_sent_ranges(&mut self) {
+        for rec in self.records.values_mut() {
+            rec.sent_ranges.clear();
+        }
+    }
+
     /// Compact summary entries for Context Section ② `F:` register.
     pub fn summary_entries(&self) -> Vec<String> {
         let mut keys: Vec<&String> = self.records.keys().collect();
@@ -212,4 +218,23 @@ pub fn unified_diff(old: &str, new: &str, path: &str, v_old: u32, v_new: u32) ->
         .context_radius(2)
         .header(&format!("{path}#v{v_old}"), &format!("{path}#v{v_new}"))
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_sent_ranges_forces_reread_without_losing_version() {
+        let mut vt = FileVersionTable::new();
+        let src = "fn a() {}\nfn b() {}\n";
+        assert_eq!(vt.observe("lib.rs", src), ObserveOutcome::Fresh { version: 1 });
+        vt.mark_range_sent("lib.rs", 1, 2);
+        assert!(vt.is_range_covered("lib.rs", 1, 2));
+
+        vt.clear_sent_ranges();
+        assert!(!vt.is_range_covered("lib.rs", 1, 2));
+        assert_eq!(vt.observe("lib.rs", src), ObserveOutcome::Unchanged { version: 1 });
+        assert!(vt.check_base("lib.rs", 1, src).is_ok());
+    }
 }

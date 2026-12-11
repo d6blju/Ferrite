@@ -563,18 +563,9 @@ fn parse_patch_block(input: &str) -> Result<PrimitiveCall, DslError> {
     }
 
     let body = &raw_lines[header_idx + 1..];
-    let s_idx = body
-        .iter()
-        .position(|l| l.trim() == "<<<SEARCH")
-        .ok_or_else(|| DslError::InvalidPrimitive("patch missing <<<SEARCH".into()))?;
-    let r_idx = body
-        .iter()
-        .position(|l| l.trim() == "===REPLACE")
-        .ok_or_else(|| DslError::InvalidPrimitive("patch missing ===REPLACE".into()))?;
-    let e_idx = body
-        .iter()
-        .position(|l| l.trim() == ">>>END")
-        .ok_or_else(|| DslError::InvalidPrimitive("patch missing >>>END".into()))?;
+    let s_idx = single_marker_index(body, "<<<SEARCH")?;
+    let r_idx = single_marker_index(body, "===REPLACE")?;
+    let e_idx = single_marker_index(body, ">>>END")?;
 
     if !(s_idx < r_idx && r_idx < e_idx) {
         return Err(DslError::InvalidPrimitive("malformed patch markers".into()));
@@ -607,6 +598,23 @@ fn parse_patch_block(input: &str) -> Result<PrimitiveCall, DslError> {
         check,
         check_cmd,
     })
+}
+
+fn single_marker_index(body: &[&str], marker: &str) -> Result<usize, DslError> {
+    let mut matches = body
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim() == marker)
+        .map(|(i, _)| i);
+    let first = matches
+        .next()
+        .ok_or_else(|| DslError::InvalidPrimitive(format!("patch missing {marker}")))?;
+    if matches.next().is_some() {
+        return Err(DslError::InvalidPrimitive(
+            "patch must contain exactly one <<<SEARCH, ===REPLACE, and >>>END marker".into(),
+        ));
+    }
+    Ok(first)
 }
 
 fn invalid_patch_check() -> DslError {
@@ -816,6 +824,9 @@ mod tests {
             check_cmd: None,
         };
         assert_eq!(parse_primitive(&pt.to_dsl()).unwrap(), pt);
+
+        let dup_marker = "patch src/lib.rs base=v1\n<<<SEARCH\na\n===REPLACE\nb\n===REPLACE\nc\n>>>END";
+        assert!(parse_primitive(dup_marker).is_err());
 
         let ck = PrimitiveCall::CheckCode {
             kind: "test".into(),

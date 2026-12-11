@@ -2,7 +2,7 @@
 
 本台账汇总了 `ferrite_dev_plan.md` 第十二节各阶段（P0–P6）的当前验收状态、已运行的本地/远端单测、真实模型基准（`deepseek-flash`）演化记录，以及仓库外报告与远端回放证据索引。
 
-> 基线提交对照：`e7ff581`（Phase 1–6 核心实现与 mock 验收脚本）-> `e42a142`（P2/P3 真实模型适配修复、基准脚本与台账收口）-> `df91ab0`（`for` 循环 R0 支持与首版前缀压缩）-> 本次构建（`fe-ctx` 512-token 缓存对齐前缀 + `fe-exec` 批输出自动保底 + `prefix-v2-full-16` 全量 16 场景实测）。
+> 基线提交对照：`e7ff581`（Phase 1–6 核心实现与 mock 验收脚本）-> `e42a142` -> `df91ab0` -> `21e02f9`（16 场景全量验证）-> `7e1667d`（`fe-ctx` 工作区相对路径引导与预算单测）-> 本次构建（`fe-code` / `ferrited` 折叠清空 `sent_ranges` 修复、`fe-dsl` 拒绝重复补丁标记）。
 
 ---
 
@@ -23,17 +23,13 @@
 ## 2. 编译、单元测试与回放留存索引
 
 ### 2.1 Rust Workspace 单测与最新优化构建
-- 最新远端 Linux（`10.0.0.137:/tmp/ferrite-p0.ZyGeqS/fixed-src`）全量编译测试（`cargo test --workspace && cargo build --bins`）：**78 passed, 0 failed, 0 ignored**（36 个测试套件全部退出码 0）。
-- 本轮新增优化与覆盖验证：
-  - `crates/fe-ctx/src/lib.rs`：`default_system_prefix()` 调优为 **2,101 字节（约 526 est. tokens，较 ~900 tokens 降幅 ~41%，精准对齐 512-token 缓存块边界）**，在 `prefix-v2-full-16` 中使首轮缓存稳定命中 512 tokens（此前多为 640 命中 / ~256 未命中，现降为 ~183 未命中）。
-  - `crates/fe-exec/src/classify.rs`：新增配对 `for <ident> in <items>; do <body...>; done` 循环 R0 安全识别（循环体和命令替换仍按原最高风险等级判定，孤立 `done`/未配对循环仍为 R2），在实测中将 `ops_07_release_mismatch` 从 4–5 轮降至 **2 轮**。
-  - `crates/fe-exec/src/executor.rs`：新增批执行自动保底输出（当整批未显式标注 `@keep` 且正常结束时，自动保留未被后续 `@N` 引用的步骤输出；若任意步骤标注了 `@keep`，则仍严格仅保留显式 `@keep`），并新增单测 `batch_without_any_keep_auto_keeps_unreferenced_outputs`。
-  - 既有近期单测同步通过：
-    - `bins/ferrited/src/main.rs`：`source_path_lookup`、`standalone_read_ignores_only_a_separate_trailing_keep`、`tool_result_markup_is_never_an_action`、`repeat_limit_uses_consecutive_parsed_actions`、`normalize_llm_reply_strips_optional_fences`。
-    - `bins/ferrited/src/deepseek_dsml.rs`：DeepSeek DSML 单调用解码与非法双补丁/多调用拒绝。
-    - `bins/ferrited/src/python_check.rs`：多行 `python3 -c` 脚本路由至 `check test` 及引号/R2/远程拦截校验。
-    - `crates/fe-exec/src/executor.rs`：`exec_wrapper_preserves_batch_safety_and_output`、`batch_without_any_keep_auto_keeps_unreferenced_outputs`。
-    - `crates/fe-llm/src/lib.rs`：`openai_payload_appends_to_the_previous_request_until_a_fold`、`openai_usage_parses_deepseek_prompt_cache_hit_tokens`。
+- 最新远端 Linux（`10.0.0.137:/tmp/ferrite-p0.ZyGeqS/fixed-src`）全量离线编译测试（`cargo test --workspace --offline && cargo build --bins --offline`）：**81 passed, 0 failed, 0 ignored**（36 个测试套件全部退出码 0）。
+- 近期核心修复与单测覆盖：
+  - `crates/fe-ctx/src/lib.rs`（`7e1667d`）：`default_system_prefix()` 调优至 **2,193 字节**（明确工作区相对路径规则并对齐 512-token 缓存边界），新增 `default_system_prefix_covers_workspace_paths_and_budget`（`fe-ctx` 3 passed）。
+  - `crates/fe-code/src/versions.rs` & `bins/ferrited/src/main.rs`：新增 `FileVersionTable::clear_sent_ranges()` 并在 `fold_if_needed()` 触发检查点折叠后自动清理已发送区间，防止折叠后重复 `read` 误返回 `=same`；新增单测 `clear_sent_ranges_forces_reread_without_losing_version` 与 `fold_clears_sent_ranges_so_reread_returns_source_lines`。
+  - `crates/fe-dsl/src/status.rs`：`parse_patch_block()` 校验 `<<<SEARCH`、`===REPLACE`、`>>>END` 各自必须精确出现一次，防止包含裸标记行的补丁损坏源码，新增重复标记拒绝单测。
+  - `crates/fe-exec/src/classify.rs` & `executor.rs`：配对 `for ...; do ...; done` 循环 R0 支持、批执行自动保底输出（`batch_without_any_keep_auto_keeps_unreferenced_outputs`）与 `exec_wrapper_preserves_batch_safety_and_output`。
+  - `bins/ferrited/src/{main.rs,deepseek_dsml.rs,python_check.rs}` & `crates/fe-llm/src/lib.rs`：DSML、多行 Python 检查、`<tool_result>` 拦截、独立 `read @keep`、OpenAI/DeepSeek 消息边界缓存与 `prompt_cache_hit_tokens` 解析。
 
 ### 2.2 远端回放与故障定位日志（`10.0.0.137`）
 - 远端留存目录：`10.0.0.137:/tmp/ferrite-p0.ZyGeqS`
@@ -90,15 +86,25 @@
 - `ops_07_release_mismatch`：3 -> **2 轮**，折算输入 854.6 -> 536.2（-37.3%）——`for` 循环 R0 修复生效。
 - `ops_08_windows_service_export`：4 -> **3 轮**，折算输入 1,098.4 -> 939.8（-14.4%）。
 
+### 3.3 同题 Dogfood 实测对比（修改 424 行 `crates/fe-ctx/src/lib.rs`，`deepseek-flash`）
+
+| 组别 / 版本 | 轮数 | 总输入 | 缓存命中 | 折算输入 (`eff`) | 输出 Token | 结果 | 关键观察 |
+|---|---|---|---|---|---|---|---|
+| Baseline（对照组） | 13 | 92,154 | 88,832 | 12,205.2 | 3,331 | **通过** (`2,185B`) | 第 1 轮读整文件后直接修改通过 |
+| Ferrite（修复前） | 41 | 155,356 | 140,544 | 28,866.4 | 6,211 | 失败（Turn 41 解析失败） | 含孤立 `===REPLACE` 损坏文件；折叠后 `read` 返回 `=same` |
+| Ferrite（折叠+标记修复后） | **33** | **129,252** | 119,168 | **22,000.8** | **2,595** | 失败（`RepeatedAction`） | 折叠后 Turn 28 重读生效（不再直接 `=same`）；但暴露出 `read` 被分页进句柄 `H:m*`（>2048B）时仍标记 `sent_ranges`，导致后续窄范围 `read` 返回 `=same` |
+
 ---
 
 ## 4. 剩余缺口根因分析
 
-1. **P2 运维轮数只差临门一脚（-41.9% vs -50% 线）**：
-   - `prefix-v2-full-16` 运维组 **8/8 全部通过且折算输入降 68.6%**（已超过 60% 线），除 `ops_04` 外的其余 7 个场景合计仅 17 轮（相对对照组 39 轮降幅达 **56.4%**）。但 `ops_04_service_override` 单独耗时 **8 轮 / 2,512 eff tokens**（Turn 1–2 先查 `systemctl` 和 `/etc/systemd/system/`，之后逐层探测相对路径），若压到 3–4 轮即可使整体运维轮数降幅稳定突破 50%。
-2. **P3 编程 Token 降幅尚未达标（-26.2% vs -40% 线）**：
-   - 系统前缀已压至 ~526 tokens 且首轮缓存命中率提升（`code_01` -50.7%、`code_02` -45.6%）。但编程短任务基数仅 ~1,080–1,520 eff tokens/场景，前缀与历史框架在 3–4 轮中的固定开销仍占比过半；同时 `code_04`、`code_06`、`code_07` 本次 Turn 1 均先发起了无必要搜索/探索（`code_06` 额外命中 `=same` 耗时 6 轮）。
-3. **P4–P6 真实环境实测缺口**：
+1. **大文件长任务下 `H:m*` 分页与 `sent_ranges` 联动缺口（Dogfood 新发现）**：
+   - `fold_if_needed` 清理 `sent_ranges` 已修复“折叠后重读直接返回 `=same`”；但当单次 `read` 超过 `2048` 字节被 `execute_code_sync` 分页进句柄 `H:m*` 时，模型仅收到 10 行预览而非完整区间文本，`sent_ranges` 却已被标记为已发送，导致后续缩小 `range=` 的 `read` 命中 `=same`（并配合 `check_prefix.py` 失败摘要信息不足引发反复尝试）。
+2. **P2 运维轮数只差临门一脚（-41.9% vs -50% 线）**：
+   - `prefix-v2-full-16` 运维组 **8/8 全部通过且折算输入降 68.6%**（已超过 60% 线）；`7e1667d` 已补充工作区相对路径引导，待后续复跑验证 `ops_04_service_override`（8 轮）是否显著下降。
+3. **P3 编程 Token 降幅尚未达标（-26.2% vs -40% 线）**：
+   - 短编程任务固定前缀与历史框架在 3–4 轮中占比仍高。
+4. **P4–P6 真实环境实测缺口**：
    - 已有 `phase4_verify.py` / `phase5_verify.py` / `phase6_verify.py` mock 验证脚本，但真实 SSH/WinRM 远程设备、Windows/macOS 24h 资源回收与重启恢复、真实内核隔离（namespace/Landlock/seccomp）、IM 审批与真实桌面/浏览器 GUI 仍待专项环境实测留档。
 
 ---
@@ -119,4 +125,6 @@
 | `read-keep-retest.json` / `ferrite-read-keep-comparison.json` | 独立 `read @keep` 兼容修复后对比 |
 | `read-summary-retest.json` / `read-summary-final.json` / `ferrite-read-summary-comparison.json` | 读取摘要与文件版本表优化后对比 |
 | `standalone-patch-retest.json` / `ferrite-standalone-patch-comparison.json` | 独立 `patch` 约束后 8 场景编程对比 |
-| `prefix-v2-full-16.json` | **当前最新**（`for` 循环 R0 + 512-token 缓存对齐前缀 + 批自动保底）全量 16 场景实测报告 |
+| `prefix-v2-full-16.json` | （`for` 循环 R0 + 512-token 缓存对齐前缀 + 批自动保底）全量 16 场景实测报告 |
+| `dogfood-ab-fe-ctx.json` | 424 行 `fe-ctx/src/lib.rs` 同题 A/B 实测（Baseline vs 修复前 Ferrite） |
+| `dogfood-ab-fe-ctx-after-fix.json` | **最新**折叠清理+补丁标记修复后的 Ferrite 同题复跑对比 |

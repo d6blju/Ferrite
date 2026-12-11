@@ -685,7 +685,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                 let max_tok = st.max_event_tokens;
                 if let Some(ctx) = st.contexts.get_mut(&task_id) {
                     ctx.append_event(format_step_event(inc.step_seq, outcome, rc, handle.as_deref(), &digest));
-                    fold_if_needed(&mut st.wal, ctx, &task_id, max_tok);
+                    fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
                 }
             }
             RecoveryAction::ProbeUncertain => {
@@ -730,7 +730,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                         None,
                         &probe_detail,
                     ));
-                    fold_if_needed(&mut st.wal, ctx, &task_id, max_tok);
+                    fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
                 }
             }
             RecoveryAction::SuspendForApproval => {
@@ -788,7 +788,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     let max_tok = st.max_event_tokens;
                     if let Some(ctx) = st.contexts.get_mut(&task_id) {
                         ctx.append_event(format!("E:PARSE_DSL:{e}"));
-                        fold_if_needed(&mut st.wal, ctx, &task_id, max_tok);
+                        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
                     }
                 }
                 if consecutive_parse_errors > 3 {
@@ -846,7 +846,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     let max_tok = st.max_event_tokens;
                     if let Some(ctx) = st.contexts.get_mut(&task_id) {
                         ctx.append_event(format!("E:PLAYBOOK_NOT_FOUND:{name}"));
-                        fold_if_needed(&mut st.wal, ctx, &task_id, max_tok);
+                        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
                     }
                 }
             }
@@ -970,7 +970,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                 let max_tok = st.max_event_tokens;
                 if let Some(ctx) = st.contexts.get_mut(&task_id) {
                     ctx.append_event(format_step_event(step_seq, outcome, rc, None, &digest));
-                    fold_if_needed(&mut st.wal, ctx, &task_id, max_tok);
+                    fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
                 }
             }
             PrimitiveCall::Exec { target, cmd, risk } => {
@@ -1071,7 +1071,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                         handle.as_deref(),
                         &digest,
                     ));
-                    fold_if_needed(&mut st.wal, ctx, &task_id, max_tok);
+                    fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
                 }
             }
         }
@@ -1236,8 +1236,17 @@ fn format_step_event(
     format!("O:{step_seq}:{out_s}({rc_s}){h} {digest}")
 }
 
-fn fold_if_needed(wal: &mut WalLog, ctx: &mut ContextManager, task_id: &str, max_tokens: usize) {
+fn fold_if_needed(
+    wal: &mut WalLog,
+    ctx: &mut ContextManager,
+    versions: Option<&mut FileVersionTable>,
+    task_id: &str,
+    max_tokens: usize,
+) {
     if let Some(ckpt) = ctx.maybe_fold(max_tokens) {
+        if let Some(vt) = versions {
+            vt.clear_sent_ranges();
+        }
         let up_to_seq = wal.last_seq();
         let _ = wal.append(WalRecord::Checkpoint {
             task_id: task_id.to_string(),
@@ -1295,7 +1304,7 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
                     None,
                     &digest,
                 ));
-                fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+                fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
             }
             return;
         }
@@ -1362,7 +1371,7 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
             None,
             &digest,
         ));
-        fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
 }
 
@@ -1441,7 +1450,7 @@ async fn execute_code_sync<F>(
             patched_rel.as_deref(),
             &digest,
         ));
-        fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
 }
 
@@ -1492,7 +1501,7 @@ async fn execute_check_for_task(
                         None,
                         &msg,
                     ));
-                    fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+                    fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
                 }
                 return;
             }
@@ -1555,7 +1564,7 @@ async fn execute_check_for_task(
             handle.as_deref(),
             &digest,
         ));
-        fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
 }
 
@@ -1770,7 +1779,7 @@ async fn execute_patch_for_task(
             handle.as_deref(),
             &digest,
         ));
-        fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
 }
 
@@ -2024,7 +2033,7 @@ async fn execute_browse_for_task(
     let max_tok = st.max_event_tokens;
     if let Some(ctx) = st.contexts.get_mut(task_id) {
         ctx.append_event(format_step_event(step_seq, outcome, rc, None, &digest));
-        fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
 }
 
@@ -2274,8 +2283,10 @@ fn normalize_llm_reply(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        canonicalize_model_history, normalize_llm_reply, parse_model_action, parse_primitive,
-        reached_repeat_limit, render_inline_batch_source, source_path_lookup, HashMap, PrimitiveCall,
+        canonicalize_model_history, default_system_prefix, fold_if_needed, normalize_llm_reply,
+        parse_model_action, parse_primitive, reached_repeat_limit, read_code,
+        render_inline_batch_source, source_path_lookup, ContextManager, FileVersionTable,
+        HashMap, PrimitiveCall, WalLog,
     };
 
     #[test]
@@ -2435,6 +2446,33 @@ mod tests {
             "done finished checks"
         );
     }
+
+    #[test]
+    fn fold_clears_sent_ranges_so_reread_returns_source_lines() {
+        let dir = std::env::temp_dir().join(format!("fe-fold-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lib.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+        let mut vt = FileVersionTable::new();
+        let first = read_code(&dir, "lib.rs", None, Some((1, 2)), &mut vt).unwrap();
+        assert!(first.contains("1:fn alpha()"));
+        let repeat = read_code(&dir, "lib.rs", None, Some((1, 2)), &mut vt).unwrap();
+        assert_eq!(repeat, "=same F:lib.rs#v1 L1-2");
+
+        let mut wal = WalLog::open(&dir.join("test.wal")).unwrap();
+        let mut ctx = ContextManager::new(default_system_prefix(), "test fold");
+        ctx.set_current_files(vt.summary_entries());
+        ctx.append_event(format!("O:1:ok(rc=0) {first}"));
+        fold_if_needed(&mut wal, &mut ctx, Some(&mut vt), "t-1", 1);
+
+        let after_fold = read_code(&dir, "lib.rs", None, Some((1, 2)), &mut vt).unwrap();
+        assert!(after_fold.contains("F:lib.rs#v1 L1-2\n1:fn alpha()"));
+        assert!(ctx
+            .render_sections()
+            .checkpoint
+            .contains("lib.rs#v1@L1-2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 async fn execute_gui_for_task(
@@ -2489,6 +2527,6 @@ async fn execute_gui_for_task(
     let max_tok = st.max_event_tokens;
     if let Some(ctx) = st.contexts.get_mut(task_id) {
         ctx.append_event(format_step_event(step_seq, outcome, rc, None, &digest));
-        fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
 }
