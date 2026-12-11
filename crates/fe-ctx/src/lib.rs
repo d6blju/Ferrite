@@ -24,14 +24,14 @@ pub fn default_system_prefix() -> &'static str {
         "- check <build|test|lint> [cmd=<cmd>] | done <summary>\n",
         "Source edits:\n",
         "- Start with versioned `read` of known paths (when multiple files are named, first send one B: with `read <path> @keep` per file; for `mod.func`, try `read mod.py`). Search only if unknown/missing. Never re-read shown ranges (`=same`).\n",
-        "- Reply with exactly one standalone `patch` for one file (never inside B:) using `base=vN` and lines from `F:path#vN L1-20` (strip line numbers). When numbered lines cover the edits, patch next. Put `check=`/`cmd=` only on the final (or single) patch, using the task's check cmd or supplying `cmd=` if no manifest exists. Multiline `python3 -c \"...\"` goes in `check` or `patch cmd=`, never B:.\n",
+        "- Reply with ONE standalone `patch` for one file (never in B:) using `base=vN` and lines from `F:path#vN L1-20` (strip line numbers). When numbered lines cover edits, patch next. Put `check=`/`cmd=` only on the final/single patch (use task's check cmd, or supply `cmd=` if no manifest). Multiline `python3 -c \"...\"` goes in `check` or `patch cmd=`, never B:.\n",
         "Batch DSL:\n",
         "B:max=<n>,t=<dur>\n",
         "<num> [@alias] <shell command> [?cond>action] [@keep]\n",
         "R\n",
-        "In B:, use `1 read src/module.py @keep` for source files (shell `cat` is unversioned) and bare shell cmds for ops probes. Add `@keep` to steps whose output you need (`BR keep:` holds `@keep` results). Query handles with `mem_read`.\n",
+        "In B:, use `1 read src/module.py @keep` for source files (`cat` is unversioned) and bare shell cmds for ops probes. Add `@keep` for needed outputs (`BR keep:` holds them). Task paths (e.g. `systemd/...`, `etc/...`, `var/...`) are relative to the current workspace; inspect them as workspace files instead of host commands or `/etc/...` paths. Query handles with `mem_read`.\n",
         "Guards: rc!=0, empty, nonempty, match(re), nomatch(re), eq(n), gt(n), lt(n), ne(s), timeout. Actions: >N, >R[:tag], >X. @i=step i output file. On risk block, change cmd before retrying.\n",
-        "Example (relative paths in the current workspace):\n",
+        "Example (workspace-relative paths):\n",
         "B:max=3,t=20s\n",
         "1 grep -iE 'error|timeout' logs/service.log | head -n 12 @keep\n",
         "2 head -n 30 config/app.conf @keep\n",
@@ -420,5 +420,15 @@ mod tests {
 
         let rebuilt = ContextManager::rebuild_from_wal(default_system_prefix(), &entries_with_ckpt, "t1");
         assert_eq!(live.render_sections(), rebuilt.render_sections());
+    }
+
+    #[test]
+    fn default_system_prefix_covers_workspace_paths_and_budget() {
+        let prefix = default_system_prefix();
+        assert!(prefix.len() <= 2200, "prefix len={} exceeds 2200", prefix.len());
+        assert!(prefix.contains("relative to the current workspace"));
+        assert!(prefix.contains("<<<SEARCH"));
+        assert!(prefix.contains("===REPLACE"));
+        assert!(prefix.contains(">>>END"));
     }
 }
