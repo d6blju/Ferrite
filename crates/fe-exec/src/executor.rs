@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -164,6 +164,8 @@ impl<'a, R: StepRunner> BatchExecutor<'a, R> {
         let mut ref_files: HashMap<u32, std::path::PathBuf> = HashMap::new();
         let mut ok_steps: Vec<u32> = Vec::new();
         let mut keep_map: BTreeMap<u32, RawKeepEntry> = BTreeMap::new();
+        let any_explicit_keep = prog.steps.iter().any(|s| s.keep);
+        let mut executed_entries: Vec<RawKeepEntry> = Vec::new();
 
         let total_deadline = Instant::now() + Duration::from_millis(prog.timeout_ms);
         let max_exec = prog.max_steps.min(prog.steps.len() as u32) as usize;
@@ -219,15 +221,15 @@ impl<'a, R: StepRunner> BatchExecutor<'a, R> {
             std::fs::write(&ref_path, cleaned.as_bytes())?;
             ref_files.insert(step.num, ref_path);
 
+            let entry = RawKeepEntry {
+                step: step.num,
+                raw_output: cleaned.clone(),
+                line_count,
+            };
             if step.keep {
-                keep_map.insert(
-                    step.num,
-                    RawKeepEntry {
-                        step: step.num,
-                        raw_output: cleaned.clone(),
-                        line_count,
-                    },
-                );
+                keep_map.insert(step.num, entry);
+            } else if !any_explicit_keep {
+                executed_entries.push(entry);
             }
 
             if run_out.timed_out {
@@ -292,6 +294,30 @@ impl<'a, R: StepRunner> BatchExecutor<'a, R> {
             ok_steps.push(step.num);
             at_step = step.num;
             cursor += 1;
+        }
+
+        // If the batch finished cleanly without any explicit `@keep`, keep unreferenced
+        // step outputs (falling back to the final executed step) so callers never get `keep:none`.
+        if keep_map.is_empty()
+            && !any_explicit_keep
+            && blocked_step.is_none()
+            && matches!(reason, ReturnReason::Done)
+            && !executed_entries.is_empty()
+        {
+            let mut referenced = HashSet::new();
+            for step in &prog.steps {
+                collect_output_refs(&step.command, &mut referenced);
+            }
+            for entry in &executed_entries {
+                if !referenced.contains(&entry.step) {
+                    keep_map.insert(entry.step, entry.clone());
+                }
+            }
+            if keep_map.is_empty() {
+                if let Some(last) = executed_entries.last() {
+                    keep_map.insert(last.step, last.clone());
+                }
+            }
         }
 
         let hit_rate_pct = if steps_planned == 0 {
@@ -396,19 +422,32 @@ fn compact_ranges(nums: &[u32]) -> Vec<OkRange> {
     ranges
 }
 
-fn substitute_output_refs(cmd: &str, ref_files: &HashMap<u32, std::path::PathBuf>) -> String {
+fn rewrite_output_refs(
+    cmd: &str,
+    ref_files: Option<&HashMap<u32, std::path::PathBuf>>,
+    refs_out: Option<&mut HashSet<u32>>,
+) -> String {
     let bytes = cmd.as_bytes();
-    let mut out = String::with_capacity(cmd.len() + 32);
+    let mut out = if ref_files.is_some() {
+        String::with_capacity(cmd.len() + 32)
+    } else {
+        String::new()
+    };
+    let mut refs_out = refs_out;
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
 
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
-            out.push(b as char);
+            if ref_files.is_some() {
+                out.push(b as char);
+            }
             if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
                 i += 1;
-                out.push(bytes[i] as char);
+                if ref_files.is_some() {
+                    out.push(bytes[i] as char);
+                }
             } else if b == q {
                 quote = None;
             }
@@ -417,7 +456,9 @@ fn substitute_output_refs(cmd: &str, ref_files: &HashMap<u32, std::path::PathBuf
         }
         if b == b'\'' || b == b'"' {
             quote = Some(b);
-            out.push(b as char);
+            if ref_files.is_some() {
+                out.push(b as char);
+            }
             i += 1;
             continue;
         }
@@ -436,7 +477,10 @@ fn substitute_output_refs(cmd: &str, ref_files: &HashMap<u32, std::path::PathBuf
                         || matches!(bytes[j], b'|' | b';' | b')' | b','));
                 if followed_by_boundary {
                     if let Ok(n) = cmd[i + 1..j].parse::<u32>() {
-                        if let Some(path) = ref_files.get(&n) {
+                        if let Some(set) = refs_out.as_deref_mut() {
+                            set.insert(n);
+                        }
+                        if let Some(path) = ref_files.and_then(|files| files.get(&n)) {
                             out.push_str(&shell_quote_path(path));
                             i = j;
                             continue;
@@ -446,10 +490,20 @@ fn substitute_output_refs(cmd: &str, ref_files: &HashMap<u32, std::path::PathBuf
             }
         }
         let ch = cmd[i..].chars().next().unwrap();
-        out.push(ch);
+        if ref_files.is_some() {
+            out.push(ch);
+        }
         i += ch.len_utf8();
     }
     out
+}
+
+fn substitute_output_refs(cmd: &str, ref_files: &HashMap<u32, std::path::PathBuf>) -> String {
+    rewrite_output_refs(cmd, Some(ref_files), None)
+}
+
+fn collect_output_refs(cmd: &str, refs_out: &mut HashSet<u32>) {
+    let _ = rewrite_output_refs(cmd, None, Some(refs_out));
 }
 
 fn shell_quote_path(p: &Path) -> String {
@@ -614,6 +668,36 @@ mod tests {
             assert_eq!(output.keeps[0].raw_output, "fixture");
             assert_eq!(output.blocked_step.unwrap().risk, RiskLevel::R2);
         }
+    }
+
+    #[tokio::test]
+    async fn batch_without_any_keep_auto_keeps_unreferenced_outputs() {
+        let runner = LocalShellRunner;
+        let classifier = SafetyClassifier::new();
+        let exec = BatchExecutor::new(&runner, &classifier);
+
+        // 1. Two unreferenced steps with no @keep -> auto-keeps both outputs.
+        let prog_both = parse_batch("B:max=2,t=5s\n1 echo alpha\n2 echo beta\nR").unwrap();
+        let out_both = exec.execute(&prog_both).await.unwrap();
+        assert_eq!(out_both.keeps.len(), 2);
+        assert_eq!(out_both.keeps[0].step, 1);
+        assert_eq!(out_both.keeps[0].raw_output, "alpha");
+        assert_eq!(out_both.keeps[1].step, 2);
+        assert_eq!(out_both.keeps[1].raw_output, "beta");
+
+        // 2. Step 2 references @1 and no @keep -> auto-keeps only step 2.
+        let prog_ref = parse_batch("B:max=2,t=5s\n1 echo alpha\n2 cat @1\nR").unwrap();
+        let out_ref = exec.execute(&prog_ref).await.unwrap();
+        assert_eq!(out_ref.keeps.len(), 1);
+        assert_eq!(out_ref.keeps[0].step, 2);
+        assert_eq!(out_ref.keeps[0].raw_output, "alpha");
+
+        // 3. Explicit @keep on step 1 -> keeps ONLY step 1.
+        let prog_explicit = parse_batch("B:max=2,t=5s\n1 echo alpha @keep\n2 echo beta\nR").unwrap();
+        let out_explicit = exec.execute(&prog_explicit).await.unwrap();
+        assert_eq!(out_explicit.keeps.len(), 1);
+        assert_eq!(out_explicit.keeps[0].step, 1);
+        assert_eq!(out_explicit.keeps[0].raw_output, "alpha");
     }
 
     #[tokio::test]
