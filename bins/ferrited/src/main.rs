@@ -1,10 +1,14 @@
+mod deepseek_dsml;
+mod python_check;
+
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
+use fe_code::symbols::{resolve_workspace_path, LangKind};
 use fe_code::{
     apply_patch, detect_check_command, find_in_workspace, outline_dir, parse_check_output,
     read_code, EditBlock, FileVersionTable,
@@ -15,7 +19,9 @@ use fe_devices::{
     format_probe_card, probe_device, ConnMethod, CredentialVault, DeviceEntry, DeviceOs,
     DeviceRegistry, SecretCredential,
 };
-use fe_dsl::{parse_primitive, BatchProgram, PrimitiveCall, ReturnReason};
+use fe_dsl::{
+    parse_batch_return, parse_primitive, BatchProgram, KeepValue, PrimitiveCall, ReturnReason,
+};
 use fe_exec::{
     finalize_batch_return, BatchExecutor, BoxFuture, LocalShellRunner, PlaybookStore,
     SafetyClassifier, StepRunOutput, StepRunner,
@@ -44,6 +50,7 @@ enum LlmBackend {
     Mock,
     Anthropic,
     Openai,
+    Deepseek,
 }
 
 #[derive(Debug, Parser)]
@@ -73,6 +80,9 @@ struct Cli {
     #[arg(long, default_value_t = 60)]
     cmd_timeout_secs: u64,
 
+    #[arg(long, value_parser = clap::value_parser!(u32).range(2..))]
+    repeat_limit: Option<u32>,
+
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
 }
@@ -101,6 +111,8 @@ struct RuntimeState {
 struct AppContext {
     state: Arc<Mutex<RuntimeState>>,
     llm: Arc<dyn LlmClient>,
+    repeat_limit: Option<u32>,
+    allow_dsml: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -180,7 +192,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         cmd_timeout_secs: cli.cmd_timeout_secs,
     }));
 
-    let app = AppContext { state, llm };
+    let app = AppContext {
+        state,
+        llm,
+        repeat_limit: cli.repeat_limit,
+        allow_dsml: matches!(cli.llm, LlmBackend::Deepseek),
+    };
 
     for (task_id, unstarted_turn) in to_resume {
         eprintln!("ferrited: resuming recovered task {task_id}");
@@ -273,6 +290,20 @@ fn build_llm_client(
                 .base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+            Ok(Arc::new(OpenAiClient::new(api_key, model, base_url)))
+        }
+        LlmBackend::Deepseek => {
+            let api_key = std::env::var("DEEPSEEK_API_KEY")
+                .or_else(|_| std::env::var("OPENAI_API_KEY"))
+                .map_err(|_| "DEEPSEEK_API_KEY or OPENAI_API_KEY env var is required")?;
+            let model = cli
+                .model
+                .clone()
+                .unwrap_or_else(|| "deepseek-chat".to_string());
+            let base_url = cli
+                .base_url
+                .clone()
+                .unwrap_or_else(|| "https://api.deepseek.com/v1".to_string());
             Ok(Arc::new(OpenAiClient::new(api_key, model, base_url)))
         }
     }
@@ -715,6 +746,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
 
     // 2. Main loop: reuse unexecuted cached turn if crashed between LlmResponse and StepBegin,
     //    otherwise invoke LLM.
+    let mut consecutive_parse_errors = 0u32;
     for _ in 0..64 {
         let (turn, response_text) = if let Some(cached_turn) = pending_cached_turn.take() {
             let st = app.state.lock().await;
@@ -743,19 +775,55 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
             }
         };
 
-        let call = match parse_primitive(&response_text) {
-            Ok(c) => c,
+        let call = match parse_model_action(&response_text, app.allow_dsml) {
+            Ok(c) => {
+                consecutive_parse_errors = 0;
+                c
+            }
             Err(e) => {
-                let mut st = app.state.lock().await;
-                if let Some(ctx) = st.contexts.get_mut(&task_id) {
-                    ctx.append_event(format!("E:PARSE_DSL:{e}"));
+                consecutive_parse_errors += 1;
+                {
+                    let mut guard = app.state.lock().await;
+                    let st = &mut *guard;
+                    let max_tok = st.max_event_tokens;
+                    if let Some(ctx) = st.contexts.get_mut(&task_id) {
+                        ctx.append_event(format!("E:PARSE_DSL:{e}"));
+                        fold_if_needed(&mut st.wal, ctx, &task_id, max_tok);
+                    }
                 }
-                drop(st);
-                fail_task(&app, &task_id, format!("turn {turn} invalid DSL: {e}")).await;
-                return;
+                if consecutive_parse_errors > 3 {
+                    fail_task(&app, &task_id, format!("turn {turn} invalid DSL: {e}")).await;
+                    return;
+                }
+                continue;
             }
         };
 
+        if let Some(limit) = app.repeat_limit {
+            let repeated = if matches!(&call, PrimitiveCall::Done { .. }) {
+                false
+            } else {
+                let st = app.state.lock().await;
+                st.tasks.get(&task_id).is_some_and(|task| {
+                    reached_repeat_limit(&task.cached_responses, turn, &call, limit, app.allow_dsml)
+                })
+            };
+            if repeated {
+                fail_task(
+                    &app,
+                    &task_id,
+                    format!("E:REPEATED_ACTION stopped before consecutive occurrence {limit}"),
+                )
+                .await;
+                return;
+            }
+        }
+
+        // Keep repeat counting independent of which paths currently exist.
+        let call = {
+            let st = app.state.lock().await;
+            versioned_source_inspection(&st.workspace, st.cmd_timeout_secs, &call).unwrap_or(call)
+        };
         match call {
             PrimitiveCall::Batch(prog) => {
                 execute_batch_for_task(&app, &task_id, prog).await;
@@ -1012,6 +1080,25 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
     fail_task(&app, &task_id, "exceeded max 64 turns".to_string()).await;
 }
 
+fn reached_repeat_limit(
+    cached_responses: &HashMap<u32, String>,
+    turn: u32,
+    action: &PrimitiveCall,
+    limit: u32,
+    allow_dsml: bool,
+) -> bool {
+    if turn < limit {
+        return false;
+    }
+    (1..limit).all(|offset| {
+        cached_responses
+            .get(&(turn - offset))
+            .and_then(|reply| parse_model_action(reply, allow_dsml).ok())
+            .as_ref()
+            == Some(action)
+    })
+}
+
 async fn invoke_llm_turn(app: &AppContext, task_id: &str) -> Result<(u32, String), String> {
     let (turn, sections, prompt_hash) = {
         let mut st = app.state.lock().await;
@@ -1023,7 +1110,9 @@ async fn invoke_llm_turn(app: &AppContext, task_id: &str) -> Result<(u32, String
         let Some(ctx) = st.contexts.get(task_id) else {
             return Err("context missing".into());
         };
-        let sections = ctx.render_sections();
+        let mut sections = ctx.render_sections();
+        canonicalize_model_history(&mut sections.events, app.allow_dsml);
+        render_inline_batch_source(&mut sections.events);
         let prompt_hash = sections.prompt_hash();
         (turn, sections, prompt_hash)
     };
@@ -1050,19 +1139,12 @@ async fn invoke_llm_turn(app: &AppContext, task_id: &str) -> Result<(u32, String
         output_tokens: reply.output_tokens,
     });
 
-    let mut cur_step = 0u32;
-    let mut cur_goal = String::new();
     if let Some(task) = st.tasks.get_mut(task_id) {
         task.completed_turns.insert(turn);
         task.cached_responses.insert(turn, reply.text.clone());
-        cur_step = task.next_step_seq.saturating_sub(1);
-        cur_goal = task.goal.clone();
     }
     if let Some(ctx) = st.contexts.get_mut(task_id) {
         ctx.append_event(format!("A:{turn}:{}", reply.text.trim()));
-        ctx.checkpoint_mut().registers.status = Some(format!(
-            "Running|turn={turn}|step={cur_step}|goal=\"{cur_goal}\""
-        ));
     }
 
     Ok((turn, reply.text))
@@ -1238,9 +1320,9 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
     };
 
     let blocked_risk = exec_out.blocked_step.as_ref().map(|b| b.risk);
-    let outcome = match exec_out.reason {
-        ReturnReason::Timeout => StepOutcome::Timeout,
-        ReturnReason::Err => StepOutcome::Error,
+    let outcome = match (blocked_risk, &exec_out.reason) {
+        (Some(_), _) | (_, ReturnReason::Err) => StepOutcome::Error,
+        (_, ReturnReason::Timeout) => StepOutcome::Timeout,
         _ => StepOutcome::Ok,
     };
 
@@ -1253,12 +1335,21 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
         return_line: return_line.clone(),
         blocked_risk,
     });
+    let digest = if exec_out
+        .blocked_step
+        .as_ref()
+        .is_some_and(|step| python_check::is_python_step(&step.cmd))
+    {
+        format!("{return_line}\nRun Python verification as a standalone check test cmd=python3 ..., outside the batch.")
+    } else {
+        return_line
+    };
     let _ = st.wal.append(WalRecord::StepEnd {
         task_id: task_id.to_string(),
         step_seq,
         rc: Some(if outcome == StepOutcome::Ok { 0 } else { 1 }),
         handle: None,
-        digest: return_line.clone(),
+        digest: digest.clone(),
         outcome,
     });
 
@@ -1269,7 +1360,7 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
             outcome,
             Some(if outcome == StepOutcome::Ok { 0 } else { 1 }),
             None,
-            &return_line,
+            &digest,
         ));
         fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
     }
@@ -1342,7 +1433,7 @@ async fn execute_code_sync<F>(
 
     let max_tok = st.max_event_tokens;
     if let Some(ctx) = st.contexts.get_mut(task_id) {
-        ctx.checkpoint_mut().registers.files = files_summary;
+        ctx.set_current_files(files_summary);
         ctx.append_event(format_step_event(
             step_seq,
             outcome,
@@ -1418,39 +1509,12 @@ async fn execute_check_for_task(
         (step_seq, ws, cmd_str, st.cmd_timeout_secs)
     };
 
-    let mut command = Command::new("sh");
-    command
-        .arg("-c")
-        .arg(&resolved_cmd)
-        .current_dir(&ws)
-        .env("PAGER", "cat")
-        .env("CARGO_TERM_COLOR", "never")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let (passed, combined, timed_out) = match command.spawn() {
-        Ok(child) => match tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            child.wait_with_output(),
-        )
-        .await
-        {
-            Ok(Ok(out)) => {
-                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                let err = String::from_utf8_lossy(&out.stderr);
-                if !err.is_empty() {
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                    text.push_str(&err);
-                }
-                (out.status.success(), text, false)
-            }
-            Ok(Err(e)) => (false, format!("wait failed: {e}"), false),
-            Err(_) => (false, "E:TIMEOUT".to_string(), true),
-        },
-        Err(e) => (false, format!("spawn failed: {e}"), false),
+    let (passed, combined, timed_out) = match resolved_cmd
+        .contains('\n')
+        .then(|| PathGuard::default().check_command(&resolved_cmd))
+    {
+        Some(Err(err)) => (false, err.to_string(), false),
+        _ => run_shell_in_dir(&ws, &resolved_cmd, timeout_secs).await,
     };
 
     let mut guard = app.state.lock().await;
@@ -1545,7 +1609,7 @@ impl StepRunner for WorkspaceStepRunner {
                     };
                     let files_summary = vt.summary_entries();
                     if let Some(ctx) = st.contexts.get_mut(&self.task_id) {
-                        ctx.checkpoint_mut().registers.files = files_summary;
+                        ctx.set_current_files(files_summary);
                     }
                     return match res {
                         Ok(output) => StepRunOutput {
@@ -1623,7 +1687,7 @@ async fn execute_patch_for_task(
             }
         }
         if let Some(ctx) = st.contexts.get_mut(task_id) {
-            ctx.checkpoint_mut().registers.files = files_summary;
+            ctx.set_current_files(files_summary);
         }
 
         let resolved_check_cmd = if patch_res.is_ok() {
@@ -1665,16 +1729,16 @@ async fn execute_patch_for_task(
                     )
                 } else {
                     match parse_check_output(&combined, passed, &mut st.pool) {
-                        Ok(parsed) => (
-                            Some(if parsed.passed { 0 } else { 1 }),
-                            format!("{patch_msg} | {}", parsed.compact_text),
-                            parsed.handle,
-                            if parsed.passed {
-                                StepOutcome::Ok
+                        Ok(parsed) => {
+                            let mut digest = format!("{patch_msg} | {}", parsed.compact_text);
+                            let (rc, outcome) = if parsed.passed {
+                                (0, StepOutcome::Ok)
                             } else {
-                                StepOutcome::Error
-                            },
-                        ),
+                                digest.push_str("\nPatch saved before verification. Prior reads of unchanged files remain valid.");
+                                (1, StepOutcome::Error)
+                            };
+                            (Some(rc), digest, parsed.handle, outcome)
+                        }
                         Err(e) => (
                             Some(1),
                             format!("{patch_msg} | {e}"),
@@ -1961,6 +2025,415 @@ async fn execute_browse_for_task(
     if let Some(ctx) = st.contexts.get_mut(task_id) {
         ctx.append_event(format_step_event(step_seq, outcome, rc, None, &digest));
         fold_if_needed(&mut st.wal, ctx, task_id, max_tok);
+    }
+}
+
+fn parse_model_action(raw: &str, allow_dsml: bool) -> Result<PrimitiveCall, fe_dsl::DslError> {
+    let reply = normalize_llm_reply(raw);
+    if is_tool_result_reply(&reply) {
+        Err(fe_dsl::DslError::InvalidPrimitive(
+            "tool-result blocks are observations. Return one bare DSL action using evidence already shown".into(),
+        ))
+    } else if allow_dsml && deepseek_dsml::is_envelope(&reply) {
+        deepseek_dsml::parse(&reply)
+    } else if let Some(check) = python_check::parse(&reply) {
+        check
+    } else if let Some(read) = parse_standalone_read_with_keep(&reply) {
+        Ok(read)
+    } else {
+        let action = parse_primitive(&reply);
+        if action.is_err()
+            && reply.starts_with("B:")
+            && reply.lines().any(|line| line.trim() == "<<<SEARCH")
+            && reply.lines().skip(1).any(|line| {
+                let mut words = line.split_whitespace();
+                words.next().is_some_and(|num| num.parse::<u32>().is_ok())
+                    && words.next() == Some("patch")
+            })
+        {
+            return Err(fe_dsl::DslError::InvalidPrimitive(
+                "Send one standalone patch outside B:. Wait for its result before sending the next patch. Attach verification to the final patch.".into(),
+            ));
+        }
+        action
+    }
+}
+
+fn source_path_lookup(call: &PrimitiveCall) -> Option<&str> {
+    let path = match call {
+        PrimitiveCall::FindCode { pattern, kind } if kind == "def" => pattern,
+        PrimitiveCall::Exec {
+            target: Target::Local,
+            cmd,
+            risk: RiskLevel::R0,
+        } => {
+            let mut words = cmd.split_ascii_whitespace();
+            let (Some("find"), Some(path)) = (words.next(), words.next()) else {
+                return None;
+            };
+            if !matches!(words.next(), None | Some("kind=def")) || words.next().is_some() {
+                return None;
+            }
+            path
+        }
+        _ => return None,
+    };
+    is_literal_source_path(path).then_some(path)
+}
+
+fn is_literal_source_path(path: &str) -> bool {
+    !path.starts_with(['-', '/'])
+        && path.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-/".contains(&c))
+        && LangKind::from_path(Path::new(path)).is_some()
+}
+
+fn prefer_versioned_source_read(workspace: &Path, path: &str) -> Option<PrimitiveCall> {
+    let (full, path) = resolve_workspace_path(workspace, path).ok()?;
+    let resolved = full.canonicalize().ok()?;
+    if !resolved.starts_with(workspace.canonicalize().ok()?) || !resolved.is_file() {
+        return None;
+    }
+    Some(PrimitiveCall::ReadCode { path, sym: None, range: None })
+}
+
+fn versioned_source_inspection(
+    workspace: &Path,
+    timeout_secs: u64,
+    call: &PrimitiveCall,
+) -> Option<PrimitiveCall> {
+    if let Some(path) = source_path_lookup(call) {
+        return prefer_versioned_source_read(workspace, path);
+    }
+    let PrimitiveCall::Exec {
+        target: Target::Local,
+        cmd,
+        risk: RiskLevel::R0,
+    } = call else {
+        return None;
+    };
+
+    // Only literal source reads, optionally preceded by a workspace listing.
+    let (listing, cats) = match cmd.split_once("&&") {
+        Some((head, tail)) if head.trim() == "ls -la" => (Some("ls -la"), tail),
+        _ => (None, cmd.as_str()),
+    };
+    PathGuard::default().check_command(cmd).ok()?;
+    let mut reads = Vec::new();
+    for segment in cats.split("&&") {
+        let mut words = segment.split_ascii_whitespace();
+        if words.next()? != "cat" {
+            return None;
+        }
+        let first = words.next()?;
+        for path in std::iter::once(first).chain(words) {
+            if !is_literal_source_path(path) {
+                return None;
+            }
+            reads.push(prefer_versioned_source_read(workspace, path)?);
+        }
+    }
+    if reads.len() == 1 && listing.is_none() {
+        return reads.pop();
+    }
+
+    let step_count = reads.len() + listing.iter().count();
+    let commands = listing
+        .into_iter()
+        .map(str::to_owned)
+        .chain(reads.iter().map(PrimitiveCall::to_dsl));
+    let mut batch = format!("B:max={step_count},t={timeout_secs}s\n");
+    for (index, command) in commands.enumerate() {
+        batch.push_str(&format!("{} {command} @keep\n", index + 1));
+    }
+    batch.push('R');
+    parse_primitive(&batch).ok()
+}
+
+fn is_tool_result_reply(reply: &str) -> bool {
+    reply.strip_prefix("<tool_result").is_some_and(|tail| {
+        tail.starts_with('>') || tail.starts_with("/>") || tail.starts_with(char::is_whitespace)
+    })
+}
+
+fn parse_standalone_read_with_keep(reply: &str) -> Option<PrimitiveCall> {
+    if reply.contains(['\r', '\n']) {
+        return None;
+    }
+    let (command, "@keep") = reply.rsplit_once(char::is_whitespace)? else {
+        return None;
+    };
+    let command = command.trim_end();
+    let ("read", _) = command.split_once(char::is_whitespace)? else {
+        return None;
+    };
+    parse_primitive(command).ok()
+}
+
+fn canonicalize_model_history(events: &mut [String], allow_dsml: bool) {
+    for event in events {
+        let Some((turn, raw)) = event.strip_prefix("A:").and_then(|tail| tail.split_once(':')) else {
+            continue;
+        };
+        let dsml = allow_dsml && raw.contains("｜｜DSML｜｜");
+        if !dsml && !raw.contains('\n') && !is_tool_result_reply(raw) && !raw.ends_with("@keep") {
+            continue;
+        }
+        let reply = normalize_llm_reply(raw);
+        if is_tool_result_reply(&reply) {
+            // Keep the raw reply in the WAL, but avoid replaying its payload as an action.
+            *event = format!("A:{turn}:[Rejected tool-result markup]");
+            continue;
+        }
+        let canonical = if dsml {
+            deepseek_dsml::parse(&reply).ok()
+        } else {
+            parse_standalone_read_with_keep(&reply)
+                .or_else(|| python_check::parse(&reply).and_then(Result::ok))
+        };
+        if let Some(call) = canonical {
+            *event = format!("A:{turn}:{}", call.to_dsl());
+        }
+    }
+}
+
+fn render_inline_batch_source(events: &mut [String]) {
+    for i in 1..events.len() {
+        let (earlier, later) = events.split_at_mut(i);
+        let action = &mut earlier[i - 1];
+        let observation = &mut later[0];
+        let Some((status, output)) = observation.split_once(' ') else {
+            continue;
+        };
+        if !status.starts_with("O:")
+            || !status.ends_with(":ok(rc=0)")
+            || !output.starts_with("BR:done@")
+        {
+            continue;
+        }
+        let Some((turn, reply)) = action.strip_prefix("A:").and_then(|s| s.split_once(':')) else {
+            continue;
+        };
+        let Ok(PrimitiveCall::Batch(program)) = parse_primitive(&normalize_llm_reply(reply)) else {
+            continue;
+        };
+        let Ok(result) = parse_batch_return(output) else {
+            continue;
+        };
+        if result.keep.is_empty() || result.keep.len() != program.steps.len() {
+            continue;
+        }
+        let inline_reads = program.steps.iter().zip(&result.keep).all(|(step, entry)| {
+            step.num == entry.step
+                && step.target.is_none()
+                && step.guards.is_empty()
+                && matches!(parse_primitive(&step.command), Ok(PrimitiveCall::ReadCode { .. }))
+                && matches!(&entry.value, KeepValue::Inline(text) if text.starts_with("F:")
+                    && text.lines().next().is_some_and(|header| header.contains(" L"))
+                    && text.lines().nth(1).is_some())
+        });
+        if inline_reads {
+            let Some((summary, _)) = observation.split_once("|keep:") else {
+                continue;
+            };
+            let mut rendered = format!("{summary}\nInline source ranges and versions:\n");
+            for entry in &result.keep {
+                if let KeepValue::Inline(text) = &entry.value {
+                    rendered.push_str(text);
+                    rendered.push_str("\n\n");
+                }
+            }
+            rendered.push_str("The inline source above already contains the numbered lines for each shown version and interval.");
+            // Keep the action role and turn position while removing the completed DSL from the model view.
+            *action = format!(
+                "A:{turn}:Versioned source reads completed ({}). The result contains the source lines and versions.",
+                result.keep.len(),
+            );
+            *observation = rendered;
+        }
+    }
+}
+
+/// Strip outer whitespace and optional markdown code fences from an LLM reply.
+fn normalize_llm_reply(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix("```") {
+        let body = match after_open.find('\n') {
+            Some(idx) => &after_open[idx + 1..],
+            None => after_open,
+        };
+        let without_close = body.trim_end();
+        let cleaned = without_close
+            .strip_suffix("```")
+            .unwrap_or(without_close)
+            .trim();
+        return cleaned.to_string();
+    }
+    trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        canonicalize_model_history, normalize_llm_reply, parse_model_action, parse_primitive,
+        reached_repeat_limit, render_inline_batch_source, source_path_lookup, HashMap, PrimitiveCall,
+    };
+
+    #[test]
+    fn invalid_batched_patch_reports_standalone_action() {
+        let patch = "patch one.py base=v1\n<<<SEARCH\nold\n===REPLACE\nnew\n>>>END";
+        let batch = format!("B:max=2,t=20s\n1 {patch}\n2 {patch}\nR");
+        assert!(parse_primitive(&batch).is_err());
+        let error = parse_model_action(&batch, true).unwrap_err().to_string();
+        assert!(error.contains("Send one standalone patch outside B:"));
+        assert_eq!(parse_model_action(patch, true), parse_primitive(patch));
+
+        let shell_batch = "B:max=1,t=20s\n1 patch --version @keep\nR";
+        assert_eq!(parse_model_action(shell_batch, true), parse_primitive(shell_batch));
+    }
+
+    #[test]
+    fn completed_batch_reads_use_summary_and_inline_sources_in_model_history() {
+        let action = "A:1:B:max=1,t=20s\n1 read module.py @keep\nR".to_string();
+        let output = "O:1:ok(rc=0) BR:done@1|ok:1|keep:1=\"F:module.py#v1 L1-1\n1:s = \\\"a\\\"\"";
+        let mut events = [action.clone(), output.to_string()];
+        render_inline_batch_source(&mut events);
+        assert_eq!(
+            events[0],
+            "A:1:Versioned source reads completed (1). The result contains the source lines and versions."
+        );
+        assert!(events[1].starts_with("O:1:ok(rc=0) BR:done@1|ok:1\n"));
+        assert!(events[1].contains("F:module.py#v1 L1-1\n1:s = \"a\""));
+        assert!(events[1].contains("already contains the numbered lines"));
+
+        for output in [
+            "O:1:ok(rc=0) BR:done@1|ok:1|keep:1=H:m1(2L)",
+            "O:1:ok(rc=0) BR:done@1|ok:1|keep:1=\"=same F:module.py#v1 L1-1\"",
+            "O:1:E:ERROR(rc=1) BR:err@1|ok:none|keep:none",
+        ] {
+            let mut events = [action.clone(), output.to_string()];
+            render_inline_batch_source(&mut events);
+            assert_eq!(events[0], action);
+            assert_eq!(events[1], output);
+        }
+
+        let shell = "A:1:B:max=1,t=20s\n1 cat module.py @keep\nR";
+        let mut events = [shell.to_string(), output.to_string()];
+        render_inline_batch_source(&mut events);
+        assert_eq!(events, [shell.to_string(), output.to_string()]);
+    }
+
+    #[test]
+    fn source_read_preference_is_limited_to_literal_local_file_lookups() {
+        for command in [
+            "exec R0 find catalog.py kind=def",
+            "exec R0 find catalog.py",
+            "find catalog.py kind=def",
+        ] {
+            let call = parse_model_action(command, true).unwrap();
+            assert_eq!(source_path_lookup(&call), Some("catalog.py"));
+        }
+        for command in [
+            "exec R2 find catalog.py",
+            "exec R0 @other find catalog.py",
+            "exec R0 find . -name catalog.py",
+            "exec R0 find catalog.py -delete",
+            "exec R0 find *.py",
+            "exec R0 find /etc/example.py",
+            "find catalog.py kind=ref",
+            "B:max=1,t=2s\n1 find catalog.py @keep\nR",
+        ] {
+            let call = parse_model_action(command, true).unwrap();
+            assert_eq!(source_path_lookup(&call), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn standalone_read_ignores_only_a_separate_trailing_keep() {
+        for command in [
+            "read config.py range=1-60",
+            "read config.py sym=resolve",
+            "read config.py",
+        ] {
+            let reply = format!("{command} @keep");
+            let expected = parse_primitive(command).unwrap();
+            assert_eq!(parse_model_action(&reply, true).unwrap(), expected);
+            let mut history = [format!("A:1:{reply}")];
+            canonicalize_model_history(&mut history, true);
+            assert_eq!(history[0], format!("A:1:{command}"));
+        }
+        for command in ["read @keep", "read config.py@keep", "exec R0 echo @keep"] {
+            assert_eq!(parse_model_action(command, true), parse_primitive(command));
+        }
+        assert!(parse_model_action("read config.py range=bad @keep", true).is_err());
+
+        let batch = "B:max=2,t=10s\n1 read config.py range=1-60 @keep\n2 read other.py\nR";
+        let action = parse_model_action(batch, true).unwrap();
+        assert_eq!(action, parse_primitive(batch).unwrap());
+        let PrimitiveCall::Batch(program) = action else {
+            panic!("expected a batch");
+        };
+        assert!(program.steps[0].keep);
+        assert!(!program.steps[1].keep);
+    }
+
+    #[test]
+    fn tool_result_markup_is_never_an_action() {
+        let result = "<tool_result>exec R0 python3 -m unittest discover</tool_result>";
+        for raw in [result.to_string(), format!("```xml\n{result}\n```")] {
+            assert!(parse_model_action(&raw, true)
+                .unwrap_err()
+                .to_string()
+                .contains("tool-result blocks are observations"));
+        }
+        assert!(parse_model_action(
+            "patch example.txt base=v1\n<<<SEARCH\n<tool_result>example</tool_result>\n===REPLACE\nlabel\n>>>END",
+            true,
+        )
+        .is_ok());
+
+        let evidence = format!("O:1:ok(rc=0) {result}");
+        let mut events = [format!("A:2:{result}"), evidence.clone()];
+        canonicalize_model_history(&mut events, true);
+        assert_eq!(events[0], "A:2:[Rejected tool-result markup]");
+        assert_eq!(events[1], evidence);
+    }
+
+    #[test]
+    fn repeat_limit_uses_consecutive_parsed_actions() {
+        let read = parse_primitive("exec R0 cat report.py").unwrap();
+        let mut prior = HashMap::from([
+            (1, "exec R0 cat report.py".to_string()),
+            (2, "```dsl\nexec [R0] cat report.py\n```".to_string()),
+        ]);
+        assert!(!reached_repeat_limit(&prior, 2, &read, 3, false));
+        assert!(reached_repeat_limit(&prior, 3, &read, 3, false));
+        let dsml = concat!(
+            "<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"exec\">",
+            "<｜｜DSML｜｜ parameter name=\"command\" string=\"true\">R0 cat report.py</｜｜DSML｜｜ parameter>",
+            "</｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>",
+        );
+        assert_eq!(parse_model_action(dsml, true).unwrap(), read);
+        assert!(parse_model_action(dsml, false).is_err());
+        prior.insert(2, dsml.to_string());
+        assert!(reached_repeat_limit(&prior, 3, &read, 3, true));
+        assert!(!reached_repeat_limit(&prior, 3, &read, 3, false));
+        prior.insert(2, "exec R0 ls".to_string());
+        assert!(!reached_repeat_limit(&prior, 3, &read, 3, true));
+        prior.insert(2, "not a primitive".to_string());
+        assert!(!reached_repeat_limit(&prior, 3, &read, 3, true));
+    }
+
+    #[test]
+    fn normalize_llm_reply_strips_optional_fences() {
+        assert_eq!(normalize_llm_reply("  exec R0 ls -la \n"), "exec R0 ls -la");
+        assert_eq!(
+            normalize_llm_reply("```dsl\nB:max=4,t=10s\n1 ls\nR\n```"),
+            "B:max=4,t=10s\n1 ls\nR"
+        );
+        assert_eq!(
+            normalize_llm_reply("```\ndone finished checks\n```"),
+            "done finished checks"
+        );
     }
 }
 

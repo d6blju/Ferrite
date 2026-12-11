@@ -184,11 +184,12 @@ impl<'a, R: StepRunner> BatchExecutor<'a, R> {
                 break;
             }
 
-            // Substitute @N refs before classification and execution.
-            let expanded_cmd = substitute_output_refs(&step.command, &ref_files);
+            // An exec wrapper in a generated step can raise the classified risk.
+            let (command, declared_risk) = step_command(&step.command);
+            let expanded_cmd = substitute_output_refs(command, &ref_files);
 
             // Hard safety gate: NEVER execute R2 or R3 inside a batch.
-            let risk = self.classifier.classify(&expanded_cmd);
+            let risk = self.classifier.classify(&expanded_cmd).max(declared_risk);
             if risk >= RiskLevel::R2 {
                 reason = ReturnReason::Return(Some(format!("risk_{risk}")));
                 at_step = step.num;
@@ -312,6 +313,22 @@ impl<'a, R: StepRunner> BatchExecutor<'a, R> {
             blocked_step,
         })
     }
+}
+
+fn step_command(command: &str) -> (&str, RiskLevel) {
+    let wrapper = command
+        .split_once(char::is_whitespace)
+        .filter(|(verb, _)| *verb == "exec")
+        .and_then(|(_, args)| args.trim_start().split_once(char::is_whitespace));
+    if let Some((label, inner)) = wrapper {
+        if let Some(risk) = RiskLevel::parse_str(label) {
+            let inner = inner.trim_start();
+            if !inner.is_empty() {
+                return (inner, risk);
+            }
+        }
+    }
+    (command, RiskLevel::R0)
 }
 
 /// Ingest kept outputs through `HandlePool` and format the final `BR:...` return line.
@@ -580,6 +597,23 @@ mod tests {
             line,
             r#"BR:done@4|ok:1-4|keep:4="100 upstream: \"10.0.0.5:8080\"""#
         );
+    }
+
+    #[tokio::test]
+    async fn exec_wrapper_preserves_batch_safety_and_output() {
+        let runner = LocalShellRunner;
+        let classifier = SafetyClassifier::new();
+        let exec = BatchExecutor::new(&runner, &classifier);
+        for blocked in ["exec R2 echo review", "exec R0 unknown-command"] {
+            let program = parse_batch(&format!(
+                "B:max=2,t=5s\n1 exec R0 printf fixture @keep\n2 {blocked}\nR",
+            ))
+            .unwrap();
+            let output = exec.execute(&program).await.unwrap();
+            assert_eq!(output.steps_executed, 1);
+            assert_eq!(output.keeps[0].raw_output, "fixture");
+            assert_eq!(output.blocked_step.unwrap().risk, RiskLevel::R2);
+        }
     }
 
     #[tokio::test]

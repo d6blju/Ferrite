@@ -169,26 +169,35 @@ impl OpenAiClient {
     }
 
     pub fn build_request_json(&self, sections: &ContextSections) -> Value {
-        let mut user_content = sections.checkpoint.clone();
-        if !sections.events.is_empty() {
-            user_content.push('\n');
-            user_content.push_str(&sections.events.join("\n"));
+        // Keep the previous request's message boundaries intact until a fold.
+        let mut messages = vec![
+            json!({"role": "system", "content": sections.prefix}),
+            json!({"role": "user", "content": sections.checkpoint}),
+        ];
+        let mut last_role = "user";
+        for event in &sections.events {
+            let action = event
+                .strip_prefix("A:")
+                .and_then(|action| action.split_once(':'));
+            let (role, content) = match action {
+                Some((_, text)) => ("assistant", text),
+                None => ("user", event.as_str()),
+            };
+            messages.push(json!({"role": role, "content": content}));
+            last_role = role;
+        }
+        if last_role == "assistant" {
+            messages.push(json!({
+                "role": "user",
+                "content": "No observation was recorded for that action. Continue the task."
+            }));
         }
 
         json!({
             "model": self.model,
             "max_tokens": self.max_tokens,
             "temperature": 0,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": sections.prefix
-                },
-                {
-                    "role": "user",
-                    "content": user_content
-                }
-            ]
+            "messages": messages
         })
     }
 }
@@ -224,11 +233,7 @@ impl LlmClient for OpenAiClient {
                 })?
                 .to_string();
 
-            let input_tokens = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-            let cached_tokens = v["usage"]["prompt_tokens_details"]["cached_tokens"]
-                .as_u64()
-                .unwrap_or(0);
-            let output_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+            let (input_tokens, cached_tokens, output_tokens) = parse_openai_usage(&v);
 
             Ok(LlmReply {
                 text: reply_text,
@@ -238,6 +243,19 @@ impl LlmClient for OpenAiClient {
             })
         })
     }
+}
+
+/// Extract `(prompt_tokens, cached_tokens, completion_tokens)` from an OpenAI-compatible
+/// response payload, supporting both `usage.prompt_tokens_details.cached_tokens` (OpenAI)
+/// and `usage.prompt_cache_hit_tokens` (DeepSeek).
+pub fn parse_openai_usage(v: &Value) -> (u64, u64, u64) {
+    let input_tokens = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let cached_tokens = v["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .or_else(|| v["usage"]["prompt_cache_hit_tokens"].as_u64())
+        .unwrap_or(0);
+    let output_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    (input_tokens, cached_tokens, output_tokens)
 }
 
 /// Deterministic script-driven LLM mock for offline integration & recovery tests.
@@ -339,14 +357,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_payload_keeps_system_prefix_byte_identical() {
+    async fn openai_payload_appends_to_the_previous_request_until_a_fold() {
         let client = OpenAiClient::new("k", "gpt-4o", "https://api.openai.com/v1");
         let mut ctx = ContextManager::new(default_system_prefix(), "test");
         let p1 = client.build_request_json(&ctx.render_sections());
-        ctx.append_event("A:1:exec R0 uname -a".to_string());
+        ctx.append_event("A:1:read sample.py");
+        ctx.set_current_files(vec!["sample.py#v1".into()]);
+        ctx.append_event("O:1:ok(rc=0) F:sample.py#v1");
         let p2 = client.build_request_json(&ctx.render_sections());
+        ctx.append_event("A:2:check test cmd=python3 -m unittest");
+        ctx.append_event("O:2:ok(rc=0) passed");
+        let p3 = client.build_request_json(&ctx.render_sections());
 
-        assert_eq!(p1["messages"][0]["content"], p2["messages"][0]["content"]);
+        let m1 = p1["messages"].as_array().unwrap();
+        let m2 = p2["messages"].as_array().unwrap();
+        let m3 = p3["messages"].as_array().unwrap();
+        assert_eq!(&m2[..m1.len()], m1);
+        assert_eq!(&m3[..m2.len()], m2);
+        assert_eq!(m2[2], json!({"role":"assistant", "content":"read sample.py"}));
+        assert_eq!(m2[3], json!({"role":"user", "content":"O:1:ok(rc=0) F:sample.py#v1"}));
+
+        ctx.maybe_fold(1).unwrap();
+        let checkpoint = ctx.render_sections();
+        assert!(checkpoint.checkpoint.contains("F:sample.py#v1"));
+        assert!(checkpoint.events.is_empty());
     }
 
     #[tokio::test]
@@ -383,5 +417,27 @@ mod tests {
         assert!(r1.text.ends_with("\nR"));
         let r2 = mock.complete(&sec).await.unwrap();
         assert_eq!(r2.text, "done batch finished");
+    }
+
+    #[test]
+    fn openai_usage_parses_deepseek_prompt_cache_hit_tokens() {
+        let v = json!({
+            "usage": {
+                "prompt_tokens": 1200,
+                "prompt_cache_hit_tokens": 960,
+                "prompt_cache_miss_tokens": 240,
+                "completion_tokens": 85
+            }
+        });
+        assert_eq!(parse_openai_usage(&v), (1200, 960, 85));
+
+        let openai_v = json!({
+            "usage": {
+                "prompt_tokens": 1000,
+                "prompt_tokens_details": { "cached_tokens": 700 },
+                "completion_tokens": 50
+            }
+        });
+        assert_eq!(parse_openai_usage(&openai_v), (1000, 700, 50));
     }
 }

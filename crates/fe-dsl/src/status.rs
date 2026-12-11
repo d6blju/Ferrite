@@ -322,6 +322,11 @@ pub fn parse_primitive(input: &str) -> Result<PrimitiveCall, DslError> {
 
     if let Some(rest) = line.strip_prefix("exec") {
         if rest.starts_with(char::is_whitespace) {
+            if unfenced.len() != 1 {
+                return Err(DslError::InvalidPrimitive(
+                    "exec takes one line; use patch for multiline file edits".into(),
+                ));
+            }
             return parse_exec(rest.trim(), line);
         }
     }
@@ -336,7 +341,11 @@ fn parse_exec(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
 
     // Optional risk prefix (R0/R1/R2/R3)
     if let Some((first, tail)) = split_first_token(s) {
-        if let Some(r) = RiskLevel::parse_str(first) {
+        let label = first
+            .strip_prefix('[')
+            .and_then(|label| label.strip_suffix(']'))
+            .unwrap_or(first);
+        if let Some(r) = RiskLevel::parse_str(label) {
             risk = r;
             s = tail.trim_start();
         }
@@ -523,19 +532,15 @@ fn parse_patch_block(input: &str) -> Result<PrimitiveCall, DslError> {
         .iter()
         .position(|l| !l.trim().is_empty())
         .ok_or_else(|| DslError::InvalidPrimitive(input.to_string()))?;
-    let header = raw_lines[header_idx].trim();
+    let header = raw_lines[header_idx].trim_start();
     let rest = header
         .strip_prefix("patch")
-        .map(str::trim)
+        .map(str::trim_start)
         .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
 
-    let mut hparts = rest.split_whitespace();
-    let path = hparts
-        .next()
-        .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?
-        .to_string();
-    let base_tok = hparts
-        .next()
+    let (path, rest) = split_first_token(rest)
+        .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+    let (base_tok, mut rest) = split_first_token(rest)
         .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
     let base: u32 = base_tok
         .strip_prefix("base=v")
@@ -545,21 +550,16 @@ fn parse_patch_block(input: &str) -> Result<PrimitiveCall, DslError> {
 
     let mut check = None;
     let mut check_cmd = None;
-    let remaining: Vec<&str> = hparts.collect();
-    let mut ri = 0;
-    while ri < remaining.len() {
-        let tok = remaining[ri];
-        if let Some(ck) = tok.strip_prefix("check=") {
-            check = Some(ck.to_string());
-            ri += 1;
-        } else if let Some(first_cmd) = tok.strip_prefix("cmd=") {
-            let mut cmd_parts = vec![first_cmd];
-            cmd_parts.extend_from_slice(&remaining[ri + 1..]);
-            check_cmd = Some(cmd_parts.join(" "));
+    while let Some((tok, tail)) = split_first_token(rest) {
+        if let Some(command) = rest.trim_start().strip_prefix("cmd=") {
+            check_cmd = Some(command.trim_start().to_string());
             break;
-        } else {
-            return Err(DslError::InvalidPrimitive(header.to_string()));
         }
+        let kind = tok
+            .strip_prefix("check=")
+            .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+        check = Some(kind.to_string());
+        rest = tail;
     }
 
     let body = &raw_lines[header_idx + 1..];
@@ -580,17 +580,67 @@ fn parse_patch_block(input: &str) -> Result<PrimitiveCall, DslError> {
         return Err(DslError::InvalidPrimitive("malformed patch markers".into()));
     }
 
+    let continuation = &body[..s_idx];
+    if continuation.iter().any(|line| !line.trim().is_empty()) {
+        let command = check_cmd.as_mut().ok_or_else(invalid_patch_check)?;
+        for line in continuation {
+            command.push('\n');
+            command.push_str(line);
+        }
+        if !matches!(check.as_deref(), Some("test" | "build" | "lint"))
+            || !is_python_script_command(command)
+        {
+            return Err(invalid_patch_check());
+        }
+    } else if let Some(command) = &mut check_cmd {
+        *command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+
     let search = body[s_idx + 1..r_idx].join("\n");
     let replace = body[r_idx + 1..e_idx].join("\n");
 
     Ok(PrimitiveCall::PatchCode {
-        path,
+        path: path.to_string(),
         base,
         search,
         replace,
         check,
         check_cmd,
     })
+}
+
+fn invalid_patch_check() -> DslError {
+    DslError::InvalidPrimitive(
+        "multiline patch verification requires check= with python3 -c and one quoted script".into(),
+    )
+}
+
+/// Whether a shell command is Python -c with one quoted argument and no shell expansion.
+pub fn is_python_script_command(command: &str) -> bool {
+    if command.contains('\0') {
+        return false;
+    }
+    let Some(("python" | "python3", args)) = split_first_token(command) else {
+        return false;
+    };
+    let Some(("-c", script)) = split_first_token(args) else {
+        return false;
+    };
+    let mut bytes = script.trim().bytes();
+    let Some(quote @ (b'\'' | b'"')) = bytes.next() else {
+        return false;
+    };
+    while let Some(byte) = bytes.next() {
+        match byte {
+            byte if byte == quote => return bytes.next().is_none(),
+            b'\\' if quote == b'"' => {
+                bytes.next();
+            }
+            b'$' | b'`' if quote == b'"' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn parse_browse(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
@@ -667,6 +717,38 @@ mod tests {
         let rendered = reg.to_lines();
         let parsed = StateRegister::parse_lines(&rendered).unwrap();
         assert_eq!(reg, parsed);
+    }
+
+    #[test]
+    fn exec_handles_bracketed_risk_and_rejects_truncated_commands() {
+        assert_eq!(
+            parse_primitive("exec [R2] cat sample.log").unwrap(),
+            parse_primitive("exec R2 cat sample.log").unwrap(),
+        );
+        assert!(parse_primitive("exec R0 python3 - <<'END'\nprint('hi')\nEND").is_err());
+    }
+
+    #[test]
+    fn patch_check_preserves_one_multiline_python_argument() {
+        let command = "python3 -c \"import units; assert units.mib_to_bytes(2)==2097152; \ntry: units.mib_to_bytes(-1)\nexcept ValueError: pass\nelse: raise SystemExit('no ValueError')\"";
+        let edits = "<<<SEARCH\ndef mib_to_bytes(mib)\n===REPLACE\ndef mib_to_bytes(mib):\n>>>END";
+        let action =
+            parse_primitive(&format!("patch units.py base=v1 check=test cmd={command}\n{edits}"))
+                .unwrap();
+        assert!(matches!(
+            &action, PrimitiveCall::PatchCode { check_cmd: Some(cmd), .. } if cmd == command
+        ));
+        assert_eq!(parse_primitive(&action.to_dsl()).unwrap(), action);
+        for invalid in [
+            format!("{command}\necho extra"),
+            "python3 -c \"import units\nprint($VALUE)\"".into(),
+            "echo 'line one\nline two'".into(),
+        ] {
+            assert!(parse_primitive(&format!(
+                "patch units.py base=v1 check=test cmd={invalid}\n{edits}"
+            ))
+            .is_err());
+        }
     }
 
     #[test]

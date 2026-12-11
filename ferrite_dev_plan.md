@@ -394,6 +394,8 @@ ferrite/
 
 ## 十二、分阶段路线图（业余时间，约 15 周；第 10 周是 MVP 线）
 
+> **实测进度与验收台账**：各阶段真实模型基准（`deepseek-flash`）、单元测试、远端回放与剩余缺口的最新汇总见 [docs/verification-ledger.md](docs/verification-ledger.md)。
+
 ### Phase 0：基准先行（第 1 周）
 - 两组基准任务，各 8~10 个：
   - **运维**：日志排查、服务诊断、配置检查、Windows 服务排障。
