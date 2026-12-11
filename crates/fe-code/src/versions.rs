@@ -171,6 +171,25 @@ impl FileVersionTable {
         }
     }
 
+    pub fn sent_ranges(&self, rel_path: &str) -> Vec<(u32, u32)> {
+        self.records
+            .get(&normalize_rel(rel_path))
+            .map(|rec| rec.sent_ranges.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn restore_sent_ranges(&mut self, rel_path: &str, ranges: Vec<(u32, u32)>) {
+        if let Some(rec) = self.records.get_mut(&normalize_rel(rel_path)) {
+            rec.sent_ranges = ranges;
+        }
+    }
+
+    pub fn clear_sent_ranges_for(&mut self, rel_path: &str) {
+        if let Some(rec) = self.records.get_mut(&normalize_rel(rel_path)) {
+            rec.sent_ranges.clear();
+        }
+    }
+
     pub fn clear_sent_ranges(&mut self) {
         for rec in self.records.values_mut() {
             rec.sent_ranges.clear();
@@ -236,5 +255,15 @@ mod tests {
         assert!(!vt.is_range_covered("lib.rs", 1, 2));
         assert_eq!(vt.observe("lib.rs", src), ObserveOutcome::Unchanged { version: 1 });
         assert!(vt.check_base("lib.rs", 1, src).is_ok());
+
+        vt.mark_range_sent("lib.rs", 1, 1);
+        let saved = vt.sent_ranges("lib.rs");
+        vt.mark_range_sent("lib.rs", 1, 2);
+        assert!(vt.is_range_covered("lib.rs", 1, 2));
+        vt.restore_sent_ranges("lib.rs", saved);
+        assert!(vt.is_range_covered("lib.rs", 1, 1));
+        assert!(!vt.is_range_covered("lib.rs", 1, 2));
+        vt.clear_sent_ranges_for("lib.rs");
+        assert!(!vt.is_range_covered("lib.rs", 1, 1));
     }
 }

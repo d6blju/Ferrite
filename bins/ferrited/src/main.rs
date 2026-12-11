@@ -851,9 +851,15 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                 }
             }
             PrimitiveCall::Outline { path, depth } => {
-                execute_code_sync(&app, &task_id, RiskLevel::R0, format!("outline {path}"), |ws, vt, _pool| {
-                    outline_dir(ws, &path, depth, vt).map(|text| (text, None))
-                })
+                execute_code_sync(
+                    &app,
+                    &task_id,
+                    RiskLevel::R0,
+                    format!("outline {path}"),
+                    2048,
+                    None,
+                    |ws, vt, _pool| outline_dir(ws, &path, depth, vt).map(|text| (text, None)),
+                )
                 .await;
             }
             PrimitiveCall::ReadCode { path, sym, range } => {
@@ -863,15 +869,29 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     range,
                 }
                 .to_dsl();
-                execute_code_sync(&app, &task_id, RiskLevel::R0, desc, |ws, vt, _pool| {
-                    read_code(ws, &path, sym.as_deref(), range, vt).map(|text| (text, None))
-                })
+                execute_code_sync(
+                    &app,
+                    &task_id,
+                    RiskLevel::R0,
+                    desc,
+                    8192,
+                    Some(&path),
+                    |ws, vt, _pool| {
+                        read_code(ws, &path, sym.as_deref(), range, vt).map(|text| (text, None))
+                    },
+                )
                 .await;
             }
             PrimitiveCall::FindCode { pattern, kind } => {
-                execute_code_sync(&app, &task_id, RiskLevel::R0, format!("find {pattern} kind={kind}"), |ws, _vt, _pool| {
-                    find_in_workspace(ws, &pattern, &kind).map(|text| (text, None))
-                })
+                execute_code_sync(
+                    &app,
+                    &task_id,
+                    RiskLevel::R0,
+                    format!("find {pattern} kind={kind}"),
+                    2048,
+                    None,
+                    |ws, _vt, _pool| find_in_workspace(ws, &pattern, &kind).map(|text| (text, None)),
+                )
                 .await;
             }
             PrimitiveCall::PatchCode {
@@ -1312,7 +1332,7 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
 
     let mut guard = app.state.lock().await;
     let st = &mut *guard;
-    let (_br, return_line) = match finalize_batch_return(&exec_out, &mut st.pool) {
+    let (br, return_line) = match finalize_batch_return(&exec_out, &mut st.pool) {
         Ok(v) => v,
         Err(e) => {
             let digest = format!("E:IO:{e}");
@@ -1327,6 +1347,30 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
             return;
         }
     };
+
+    let mut cleared_paged_read = false;
+    for entry in &br.keep {
+        if matches!(entry.value, KeepValue::Handle { .. }) {
+            if let Some(step) = prog.steps.iter().find(|s| s.num == entry.step) {
+                if let Ok(PrimitiveCall::ReadCode { path, .. }) = parse_primitive(&step.command) {
+                    if let Some(vt) = st.file_versions.get_mut(task_id) {
+                        vt.clear_sent_ranges_for(&path);
+                        cleared_paged_read = true;
+                    }
+                }
+            }
+        }
+    }
+    if cleared_paged_read {
+        let summary = st
+            .file_versions
+            .get(task_id)
+            .map(FileVersionTable::summary_entries)
+            .unwrap_or_default();
+        if let Some(ctx) = st.contexts.get_mut(task_id) {
+            ctx.set_current_files(summary);
+        }
+    }
 
     let blocked_risk = exec_out.blocked_step.as_ref().map(|b| b.risk);
     let outcome = match (blocked_risk, &exec_out.reason) {
@@ -1380,12 +1424,27 @@ async fn execute_code_sync<F>(
     task_id: &str,
     risk: RiskLevel,
     cmd_desc: String,
+    inline_limit: usize,
+    read_path: Option<&str>,
     op: F,
 ) where
     F: FnOnce(&std::path::Path, &mut FileVersionTable, &mut HandlePool) -> Result<(String, Option<String>), fe_code::CodeError>,
 {
     let mut guard = app.state.lock().await;
-    let st = &mut *guard;
+    run_code_sync_step(&mut guard, task_id, risk, cmd_desc, inline_limit, read_path, op);
+}
+
+fn run_code_sync_step<F>(
+    st: &mut RuntimeState,
+    task_id: &str,
+    risk: RiskLevel,
+    cmd_desc: String,
+    inline_limit: usize,
+    read_path: Option<&str>,
+    op: F,
+) where
+    F: FnOnce(&std::path::Path, &mut FileVersionTable, &mut HandlePool) -> Result<(String, Option<String>), fe_code::CodeError>,
+{
     let Some(task) = st.tasks.get_mut(task_id) else {
         return;
     };
@@ -1404,17 +1463,22 @@ async fn execute_code_sync<F>(
         .file_versions
         .entry(task_id.to_string())
         .or_insert_with(FileVersionTable::new);
+    let prev_ranges = read_path.map(|p| vt.sent_ranges(p));
 
     let res = op(&ws, vt, &mut st.pool);
-    let files_summary = vt.summary_entries();
 
     let (rc, digest, outcome, patched_rel) = match res {
         Ok((text, patched)) => {
-            let (handle_opt, compact) = if text.len() > 2048 {
+            let (handle_opt, compact) = if text.len() > inline_limit {
                 ingest_output(&mut st.pool, &text)
             } else {
                 (None, text)
             };
+            if handle_opt.is_some() {
+                if let (Some(rel), Some(prev)) = (read_path, prev_ranges) {
+                    vt.restore_sent_ranges(rel, prev);
+                }
+            }
             if let Some(rel) = patched.as_deref() {
                 if let Some(rec) = vt.get(rel) {
                     let _ = st.wal.append(WalRecord::FileVersion {
@@ -1430,6 +1494,7 @@ async fn execute_code_sync<F>(
         }
         Err(err) => (Some(1), err.to_string(), StepOutcome::Error, None),
     };
+    let files_summary = vt.summary_entries();
 
     let _ = st.wal.append(WalRecord::StepEnd {
         task_id: task_id.to_string(),
@@ -2285,8 +2350,9 @@ mod tests {
     use super::{
         canonicalize_model_history, default_system_prefix, fold_if_needed, normalize_llm_reply,
         parse_model_action, parse_primitive, reached_repeat_limit, read_code,
-        render_inline_batch_source, source_path_lookup, ContextManager, FileVersionTable,
-        HashMap, PrimitiveCall, WalLog,
+        render_inline_batch_source, run_code_sync_step, source_path_lookup, ContextManager,
+        DeviceRegistry, FileVersionTable, HandlePool, HashMap, PlaybookStore, PrimitiveCall,
+        RiskLevel, RuntimeState, SafetyClassifier, SshPool, TaskState, WalLog, WinRmClient,
     };
 
     #[test]
@@ -2471,6 +2537,94 @@ mod tests {
             .render_sections()
             .checkpoint
             .contains("lib.rs#v1@L1-2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_read_does_not_mark_sent_ranges_while_inline_read_dedups() {
+        let dir = std::env::temp_dir().join(format!("fe-paged-read-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // > 8192 bytes across 120 lines triggers handle paging on `read big.rs`.
+        let big_body: String = (1..=120)
+            .map(|i| format!("// line {i:03}: {}\n", "x".repeat(75)))
+            .collect();
+        std::fs::write(dir.join("big.rs"), &big_body).unwrap();
+        std::fs::write(dir.join("small.rs"), "fn small() -> i32 {\n    42\n}\n").unwrap();
+
+        let mut st = RuntimeState {
+            data_dir: data_dir.clone(),
+            wal: WalLog::open(&data_dir.join("wal.bin")).unwrap(),
+            pool: HandlePool::open(&data_dir).unwrap(),
+            tasks: HashMap::from([("t-1".into(), TaskState::new("t-1", "test"))]),
+            contexts: HashMap::from([(
+                "t-1".into(),
+                ContextManager::new(default_system_prefix(), "test"),
+            )]),
+            classifier: SafetyClassifier::new(),
+            playbooks: PlaybookStore::open(&data_dir.join("playbooks")).unwrap(),
+            devices: DeviceRegistry::load(data_dir.join("devices.json"), None).unwrap(),
+            ssh_pool: SshPool::new(data_dir.join("ssh_mux")).unwrap(),
+            winrm: WinRmClient::default(),
+            work_layers: HashMap::new(),
+            uia_sessions: HashMap::new(),
+            workspace: dir.clone(),
+            file_versions: HashMap::new(),
+            next_task_num: 2,
+            max_event_tokens: 6000,
+            cmd_timeout_secs: 60,
+        };
+
+        // 1. Paged read of big.rs (>8192B) must NOT mark L1-120 as sent.
+        run_code_sync_step(
+            &mut st,
+            "t-1",
+            RiskLevel::R0,
+            "read big.rs".into(),
+            8192,
+            Some("big.rs"),
+            |ws, vt, _pool| read_code(ws, "big.rs", None, None, vt).map(|t| (t, None)),
+        );
+        let vt = st.file_versions.get("t-1").unwrap();
+        assert!(vt.sent_ranges("big.rs").is_empty());
+
+        // Follow-up narrower read returns inline source lines (<=8192B), NOT `=same`.
+        run_code_sync_step(
+            &mut st,
+            "t-1",
+            RiskLevel::R0,
+            "read big.rs range=1-10".into(),
+            8192,
+            Some("big.rs"),
+            |ws, vt, _pool| read_code(ws, "big.rs", None, Some((1, 10)), vt).map(|t| (t, None)),
+        );
+        let evs = st.contexts.get("t-1").unwrap().events();
+        assert!(evs.last().unwrap().contains("F:big.rs#v1 L1-10"));
+
+        // 2. Inline read of small.rs marks sent_ranges so repeat read returns `=same`.
+        run_code_sync_step(
+            &mut st,
+            "t-1",
+            RiskLevel::R0,
+            "read small.rs".into(),
+            8192,
+            Some("small.rs"),
+            |ws, vt, _pool| read_code(ws, "small.rs", None, None, vt).map(|t| (t, None)),
+        );
+        run_code_sync_step(
+            &mut st,
+            "t-1",
+            RiskLevel::R0,
+            "read small.rs".into(),
+            8192,
+            Some("small.rs"),
+            |ws, vt, _pool| read_code(ws, "small.rs", None, None, vt).map(|t| (t, None)),
+        );
+        let evs = st.contexts.get("t-1").unwrap().events();
+        assert!(evs.last().unwrap().contains("=same F:small.rs#v1 L1-3"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
