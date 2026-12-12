@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod read_delivery_tests;
 mod deepseek_dsml;
 mod python_check;
 
@@ -8,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use fe_code::symbols::{resolve_workspace_path, LangKind};
+use fe_code::symbols::{prepare_read_code, resolve_workspace_path, LangKind, ReadReceipt};
 use fe_code::{
     apply_patch, detect_check_command, find_in_workspace, outline_dir, parse_check_output,
-    read_code, EditBlock, FileVersionTable,
+    EditBlock, FileVersionTable,
 };
 use fe_browser::BrowserSession;
 use fe_ctx::{default_system_prefix, ContextManager};
@@ -857,7 +859,6 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     RiskLevel::R0,
                     format!("outline {path}"),
                     2048,
-                    None,
                     |ws, vt, _pool| outline_dir(ws, &path, depth, vt).map(|text| (text, None)),
                 )
                 .await;
@@ -875,9 +876,8 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     RiskLevel::R0,
                     desc,
                     8192,
-                    Some(&path),
                     |ws, vt, _pool| {
-                        read_code(ws, &path, sym.as_deref(), range, vt).map(|text| (text, None))
+                        prepare_read_code(ws, &path, sym.as_deref(), range, vt)
                     },
                 )
                 .await;
@@ -889,7 +889,6 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     RiskLevel::R0,
                     format!("find {pattern} kind={kind}"),
                     2048,
-                    None,
                     |ws, _vt, _pool| find_in_workspace(ws, &pattern, &kind).map(|text| (text, None)),
                 )
                 .await;
@@ -1299,6 +1298,7 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
         app: app.clone(),
         task_id: task_id.to_string(),
         fallback: LocalShellRunner,
+        pending: std::sync::Mutex::new(HashMap::new()),
     };
     let exec = BatchExecutor::new(&runner, &classifier);
     let exec_out = match exec.execute(&prog).await {
@@ -1348,27 +1348,20 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
         }
     };
 
-    let mut cleared_paged_read = false;
-    for entry in &br.keep {
-        if matches!(entry.value, KeepValue::Handle { .. }) {
-            if let Some(step) = prog.steps.iter().find(|s| s.num == entry.step) {
-                if let Ok(PrimitiveCall::ReadCode { path, .. }) = parse_primitive(&step.command) {
-                    if let Some(vt) = st.file_versions.get_mut(task_id) {
-                        vt.clear_sent_ranges_for(&path);
-                        cleared_paged_read = true;
-                    }
+    // Only retained, exact inline source was delivered. A handle, a derived shell
+    // result, a skipped step or an unkept read must not silence the next read.
+    if let Some(vt) = st.file_versions.get_mut(task_id) {
+        let mut pending = runner.pending.into_inner().expect("batch receipt lock");
+        for entry in &br.keep {
+            if let KeepValue::Inline(text) = &entry.value {
+                if let Some(receipt) = pending.remove(text) {
+                    receipt.delivered(vt);
                 }
             }
         }
-    }
-    if cleared_paged_read {
-        let summary = st
-            .file_versions
-            .get(task_id)
-            .map(FileVersionTable::summary_entries)
-            .unwrap_or_default();
+        let files = vt.summary_entries();
         if let Some(ctx) = st.contexts.get_mut(task_id) {
-            ctx.set_current_files(summary);
+            ctx.set_current_files(files);
         }
     }
 
@@ -1425,13 +1418,12 @@ async fn execute_code_sync<F>(
     risk: RiskLevel,
     cmd_desc: String,
     inline_limit: usize,
-    read_path: Option<&str>,
     op: F,
 ) where
-    F: FnOnce(&std::path::Path, &mut FileVersionTable, &mut HandlePool) -> Result<(String, Option<String>), fe_code::CodeError>,
+    F: FnOnce(&std::path::Path, &mut FileVersionTable, &mut HandlePool) -> Result<(String, Option<ReadReceipt>), fe_code::CodeError>,
 {
     let mut guard = app.state.lock().await;
-    run_code_sync_step(&mut guard, task_id, risk, cmd_desc, inline_limit, read_path, op);
+    run_code_sync_step(&mut guard, task_id, risk, cmd_desc, inline_limit, op);
 }
 
 fn run_code_sync_step<F>(
@@ -1440,10 +1432,9 @@ fn run_code_sync_step<F>(
     risk: RiskLevel,
     cmd_desc: String,
     inline_limit: usize,
-    read_path: Option<&str>,
     op: F,
 ) where
-    F: FnOnce(&std::path::Path, &mut FileVersionTable, &mut HandlePool) -> Result<(String, Option<String>), fe_code::CodeError>,
+    F: FnOnce(&std::path::Path, &mut FileVersionTable, &mut HandlePool) -> Result<(String, Option<ReadReceipt>), fe_code::CodeError>,
 {
     let Some(task) = st.tasks.get_mut(task_id) else {
         return;
@@ -1463,35 +1454,28 @@ fn run_code_sync_step<F>(
         .file_versions
         .entry(task_id.to_string())
         .or_insert_with(FileVersionTable::new);
-    let prev_ranges = read_path.map(|p| vt.sent_ranges(p));
-
     let res = op(&ws, vt, &mut st.pool);
-
-    let (rc, digest, outcome, patched_rel) = match res {
-        Ok((text, patched)) => {
-            let (handle_opt, compact) = if text.len() > inline_limit {
-                ingest_output(&mut st.pool, &text)
-            } else {
-                (None, text)
-            };
-            if handle_opt.is_some() {
-                if let (Some(rel), Some(prev)) = (read_path, prev_ranges) {
-                    vt.restore_sent_ranges(rel, prev);
-                }
+    let (rc, digest, outcome, handle) = match res {
+        Ok((text, receipt)) if text.len() <= inline_limit => {
+            if let Some(receipt) = receipt {
+                receipt.delivered(vt);
             }
-            if let Some(rel) = patched.as_deref() {
-                if let Some(rec) = vt.get(rel) {
-                    let _ = st.wal.append(WalRecord::FileVersion {
-                        task_id: task_id.to_string(),
-                        path: rec.path.clone(),
-                        hash: rec.hash.clone(),
-                        version: rec.version,
-                        sent_ranges: rec.sent_ranges.clone(),
-                    });
-                }
-            }
-            (Some(0), compact, StepOutcome::Ok, handle_opt)
+            (Some(0), text, StepOutcome::Ok, None)
         }
+        Ok((text, receipt)) => match st.pool.ingest(&text) {
+            Ok(IngestResult::Inline(compact)) => {
+                if compact == text {
+                    if let Some(receipt) = receipt {
+                        receipt.delivered(vt);
+                    }
+                }
+                (Some(0), compact, StepOutcome::Ok, None)
+            }
+            Ok(IngestResult::Paged(preview)) => {
+                (Some(0), preview.format_compact(), StepOutcome::Ok, Some(preview.handle))
+            }
+            Err(err) => (Some(1), format!("E:IO:{err}"), StepOutcome::Error, None),
+        },
         Err(err) => (Some(1), err.to_string(), StepOutcome::Error, None),
     };
     let files_summary = vt.summary_entries();
@@ -1500,7 +1484,7 @@ fn run_code_sync_step<F>(
         task_id: task_id.to_string(),
         step_seq,
         rc,
-        handle: patched_rel.clone(),
+        handle: handle.clone(),
         digest: digest.clone(),
         outcome,
     });
@@ -1512,7 +1496,7 @@ fn run_code_sync_step<F>(
             step_seq,
             outcome,
             rc,
-            patched_rel.as_deref(),
+            handle.as_deref(),
             &digest,
         ));
         fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
@@ -1637,6 +1621,9 @@ struct WorkspaceStepRunner {
     app: AppContext,
     task_id: String,
     fallback: LocalShellRunner,
+    // Bounded by one inline return per distinct actual batch read. Use the exact
+    // content as the key: an output modified by sanitization is not full source.
+    pending: std::sync::Mutex<HashMap<String, ReadReceipt>>,
 }
 
 impl StepRunner for WorkspaceStepRunner {
@@ -1674,7 +1661,16 @@ impl StepRunner for WorkspaceStepRunner {
                     let res = match call {
                         PrimitiveCall::Outline { path, depth } => outline_dir(&ws, &path, depth, vt),
                         PrimitiveCall::ReadCode { path, sym, range } => {
-                            read_code(&ws, &path, sym.as_deref(), range, vt)
+                            prepare_read_code(&ws, &path, sym.as_deref(), range, vt)
+                                .map(|(text, receipt)| {
+                                    if text.len() <= fe_io::pool::INLINE_THRESHOLD_BYTES {
+                                        if let Some(receipt) = receipt {
+                                            self.pending.lock().expect("batch receipt lock")
+                                                .insert(text.clone(), receipt);
+                                        }
+                                    }
+                                    text
+                                })
                         }
                         PrimitiveCall::FindCode { pattern, kind } => {
                             find_in_workspace(&ws, &pattern, &kind)
@@ -2349,11 +2345,13 @@ fn normalize_llm_reply(raw: &str) -> String {
 mod tests {
     use super::{
         canonicalize_model_history, default_system_prefix, fold_if_needed, normalize_llm_reply,
-        parse_model_action, parse_primitive, reached_repeat_limit, read_code,
+        parse_model_action, parse_primitive, prepare_read_code, reached_repeat_limit,
         render_inline_batch_source, run_code_sync_step, source_path_lookup, ContextManager,
         DeviceRegistry, FileVersionTable, HandlePool, HashMap, PlaybookStore, PrimitiveCall,
         RiskLevel, RuntimeState, SafetyClassifier, SshPool, TaskState, WalLog, WinRmClient,
     };
+
+    use fe_code::read_code;
 
     #[test]
     fn invalid_batched_patch_reports_standalone_action() {
@@ -2584,8 +2582,7 @@ mod tests {
             RiskLevel::R0,
             "read big.rs".into(),
             8192,
-            Some("big.rs"),
-            |ws, vt, _pool| read_code(ws, "big.rs", None, None, vt).map(|t| (t, None)),
+            |ws, vt, _pool| prepare_read_code(ws, "big.rs", None, None, vt),
         );
         let vt = st.file_versions.get("t-1").unwrap();
         assert!(vt.sent_ranges("big.rs").is_empty());
@@ -2597,8 +2594,7 @@ mod tests {
             RiskLevel::R0,
             "read big.rs range=1-10".into(),
             8192,
-            Some("big.rs"),
-            |ws, vt, _pool| read_code(ws, "big.rs", None, Some((1, 10)), vt).map(|t| (t, None)),
+            |ws, vt, _pool| prepare_read_code(ws, "big.rs", None, Some((1, 10)), vt),
         );
         let evs = st.contexts.get("t-1").unwrap().events();
         assert!(evs.last().unwrap().contains("F:big.rs#v1 L1-10"));
@@ -2610,8 +2606,7 @@ mod tests {
             RiskLevel::R0,
             "read small.rs".into(),
             8192,
-            Some("small.rs"),
-            |ws, vt, _pool| read_code(ws, "small.rs", None, None, vt).map(|t| (t, None)),
+            |ws, vt, _pool| prepare_read_code(ws, "small.rs", None, None, vt),
         );
         run_code_sync_step(
             &mut st,
@@ -2619,8 +2614,7 @@ mod tests {
             RiskLevel::R0,
             "read small.rs".into(),
             8192,
-            Some("small.rs"),
-            |ws, vt, _pool| read_code(ws, "small.rs", None, None, vt).map(|t| (t, None)),
+            |ws, vt, _pool| prepare_read_code(ws, "small.rs", None, None, vt),
         );
         let evs = st.contexts.get("t-1").unwrap().events();
         assert!(evs.last().unwrap().contains("=same F:small.rs#v1 L1-3"));

@@ -527,15 +527,25 @@ def collect_run(run, *args):
         return {"error": "{}: {}".format(type(exc).__name__, exc)}
 
 
+def reduction(reference, candidate):
+    return 1 - candidate / reference if reference > 0 else None
+
+
+def percent(value):
+    return "{:.1%}".format(value) if value is not None else "n/a"
+
+
 def summarize_suite(rows, suite, token_target, turn_target):
     selected = [row for row in rows if row["suite"] == suite]
-    expected = sum(sc["suite"] == suite for sc in SCENARIOS)
+    expected_ids = {sc["id"] for sc in SCENARIOS if sc["suite"] == suite}
+    expected = len(expected_ids)
+    complete = len(selected) == expected and {row["id"] for row in selected} == expected_ids
     paired = [row for row in selected if all("error" not in row[arm] for arm in ("baseline", "ferrite"))]
     summary = {
         "tasks": len(selected),
         "expected_tasks": expected,
         "measured_pairs": len(paired),
-        "baseline_complete": sum("error" not in row["baseline"] for row in selected) == expected,
+        "baseline_complete": complete and all("error" not in row["baseline"] for row in selected),
         "token_reduction_target": token_target,
         "turn_reduction_target": turn_target,
         "acceptance_met": None,
@@ -546,15 +556,29 @@ def summarize_suite(rows, suite, token_target, turn_target):
             "turns", "prompt_tokens", "cached_tokens", "uncached_tokens",
             "output_tokens", "eff_input_tokens", "elapsed_s", "passed",
         )}
+    summary["failed_case_ids"] = {
+        arm: [row["id"] for row in selected if "error" in row[arm] or not row[arm]["passed"]]
+        for arm in ("baseline", "ferrite")
+    }
+    # This diagnostic does not change the all-pairs acceptance gate.
+    both_passed = [row for row in paired if row["baseline"]["passed"] and row["ferrite"]["passed"]]
+    summary["both_passed_sensitivity"] = {"pairs": len(both_passed)}
+    for metric, key in (("turns", "turn_reduction"), ("eff_input_tokens", "input_token_reduction")):
+        summary["both_passed_sensitivity"][key] = reduction(
+            sum(row["baseline"][metric] for row in both_passed),
+            sum(row["ferrite"][metric] for row in both_passed),
+        )
     baseline = summary["baseline"]
     ferrite = summary["ferrite"]
     if paired:
-        summary["input_token_reduction"] = 1 - ferrite["eff_input_tokens"] / baseline["eff_input_tokens"]
-        summary["turn_reduction"] = 1 - ferrite["turns"] / baseline["turns"]
-    if len(paired) == expected:
+        summary["input_token_reduction"] = reduction(baseline["eff_input_tokens"], ferrite["eff_input_tokens"])
+        summary["turn_reduction"] = reduction(baseline["turns"], ferrite["turns"])
+    if paired and complete and len(paired) == expected:
+        tokens = summary["input_token_reduction"]
+        turns = summary["turn_reduction"]
         summary["acceptance_met"] = (
-            summary["input_token_reduction"] >= token_target
-            and summary["turn_reduction"] >= turn_target
+            tokens is not None and tokens >= token_target
+            and turns is not None and turns >= turn_target
             and ferrite["passed"] >= baseline["passed"]
             and baseline["passed"] > 0
         )
@@ -663,11 +687,20 @@ def main():
                 suite, metrics["measured_pairs"], metrics["expected_tasks"], metrics["acceptance_met"],
             ))
             if metrics["measured_pairs"]:
-                print("  effective input reduction={:.1%}, turn reduction={:.1%}, "
+                print("  effective input reduction={}, turn reduction={}, "
                       "baseline passes={}, Ferrite passes={}".format(
-                    metrics["input_token_reduction"], metrics["turn_reduction"],
+                    percent(metrics["input_token_reduction"]), percent(metrics["turn_reduction"]),
                     metrics["baseline"]["passed"], metrics["ferrite"]["passed"],
                 ))
+                sensitivity = metrics["both_passed_sensitivity"]
+                if sensitivity["pairs"] < metrics["measured_pairs"]:
+                    print(
+                        "  both-pass sensitivity ({} pairs, not the acceptance gate): "
+                        "effective input reduction={}, turn reduction={}; failed cases={}".format(
+                            sensitivity["pairs"], percent(sensitivity["input_token_reduction"]),
+                            percent(sensitivity["turn_reduction"]), metrics["failed_case_ids"],
+                        )
+                    )
     print("Report written to {}".format(args.report))
     return int(any("error" in row[arm] for row in rows for arm in ("baseline", "ferrite")))
 

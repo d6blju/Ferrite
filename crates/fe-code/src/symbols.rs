@@ -278,14 +278,43 @@ pub(crate) fn collect_files(
     Ok(())
 }
 
-/// Read a file by symbol name or line range with version deduplication and diff emission.
+/// A numbered interval that may be marked as seen only after its source is delivered.
+#[derive(Debug)]
+pub struct ReadReceipt {
+    path: String,
+    version: u32,
+    start: u32,
+    end: u32,
+}
+
+impl ReadReceipt {
+    pub fn delivered(self, versions: &mut FileVersionTable) {
+        if versions.get(&self.path).is_some_and(|rec| rec.version == self.version) {
+            versions.mark_range_sent(&self.path, self.start, self.end);
+        }
+    }
+}
+
+/// Synchronous direct delivery (no transport paging or discarded results).
 pub fn read_code(
+    root: &Path, rel_path: &str, sym: Option<&str>, range: Option<(usize, usize)>,
+    versions: &mut FileVersionTable,
+) -> Result<String, CodeError> {
+    let (text, receipt) = prepare_read_code(root, rel_path, sym, range, versions)?;
+    if let Some(receipt) = receipt {
+        receipt.delivered(versions);
+    }
+    Ok(text)
+}
+
+/// Observe the latest version but defer delivery accounting to the transport.
+pub fn prepare_read_code(
     root: &Path,
     rel_path: &str,
     sym: Option<&str>,
     range: Option<(usize, usize)>,
     versions: &mut FileVersionTable,
-) -> Result<String, CodeError> {
+) -> Result<(String, Option<ReadReceipt>), CodeError> {
     let (full, norm) = resolve_workspace_path(root, rel_path)?;
     let content = fs::read_to_string(&full)?;
     let file_lines: Vec<&str> = content.lines().collect();
@@ -298,10 +327,10 @@ pub fn read_code(
         diff,
     } = outcome
     {
-        return Ok(format!(
+        return Ok((format!(
             "F:{norm}#v{new_version} (diff v{prev_version}->v{new_version})\n{}",
             diff.trim_end()
-        ));
+        ), None));
     }
 
     let version = match outcome {
@@ -331,10 +360,8 @@ pub fn read_code(
     if matches!(outcome, ObserveOutcome::Unchanged { .. })
         && versions.is_range_covered(&norm, start_line as u32, end_line as u32)
     {
-        return Ok(format!("=same F:{norm}#v{version} L{start_line}-{end_line}"));
+        return Ok((format!("=same F:{norm}#v{version} L{start_line}-{end_line}"), None));
     }
-
-    versions.mark_range_sent(&norm, start_line as u32, end_line as u32);
 
     let mut out = format!("F:{norm}#v{version} L{start_line}-{end_line}");
     if !file_lines.is_empty() {
@@ -344,7 +371,7 @@ pub fn read_code(
             }
         }
     }
-    Ok(out)
+    Ok((out, Some(ReadReceipt { path: norm, version, start: start_line as u32, end: end_line as u32 })))
 }
 
 #[cfg(test)]
