@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use fe_dsl::{
@@ -11,7 +10,6 @@ use fe_dsl::{
 };
 use fe_io::{sanitize_output, HandlePool, IngestResult, IoError, SanitizeConfig};
 use fe_proto::RiskLevel;
-use tokio::process::Command;
 
 use crate::classify::SafetyClassifier;
 use crate::guard::eval_guard;
@@ -55,55 +53,7 @@ impl StepRunner for LocalShellRunner {
                 };
             }
 
-            let mut command = Command::new("sh");
-            command
-                .arg("-c")
-                .arg(cmd)
-                .env("PAGER", "cat")
-                .env("DEBIAN_FRONTEND", "noninteractive")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            let child = match command.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    return StepRunOutput {
-                        rc: None,
-                        output: format!("spawn failed: {e}"),
-                        timed_out: false,
-                    };
-                }
-            };
-
-            match tokio::time::timeout(timeout, child.wait_with_output()).await {
-                Ok(Ok(out)) => {
-                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    if !err.is_empty() {
-                        if !combined.is_empty() && !combined.ends_with('\n') {
-                            combined.push('\n');
-                        }
-                        combined.push_str(&err);
-                    }
-                    StepRunOutput {
-                        rc: out.status.code(),
-                        output: combined,
-                        timed_out: false,
-                    }
-                }
-                Ok(Err(e)) => StepRunOutput {
-                    rc: None,
-                    output: format!("wait failed: {e}"),
-                    timed_out: false,
-                },
-                Err(_) => StepRunOutput {
-                    rc: None,
-                    output: "E:TIMEOUT".to_string(),
-                    timed_out: true,
-                },
-            }
+            crate::process::run_local(cmd, timeout).await
         })
     }
 }
@@ -703,12 +653,12 @@ mod tests {
     #[tokio::test]
     async fn local_runner_substitutes_at_ref_files() {
         let dir = tempfile::tempdir().unwrap();
-        let log_file = dir.path().join("sample.log");
+        let log_file = dir.path().join("sample data.log");
         std::fs::write(&log_file, "alpha\nneedle_one\nbeta\nneedle_two\n").unwrap();
 
         let dsl = format!(
             "B:max=4,t=10s\n1 cat {}\n2 grep -c needle @1 ?eq(0)>R:none\n3 grep needle @1 @keep\nR",
-            log_file.display()
+            shell_quote_path(&log_file)
         );
         let prog = parse_batch(&dsl).unwrap();
         let runner = LocalShellRunner;

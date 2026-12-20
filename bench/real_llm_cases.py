@@ -95,11 +95,20 @@ def verify_ops_02_disk_hog(ws, summary):
         "k": 1024, "kb": 1000, "kib": 1024,
         "m": 1024 ** 2, "mb": 1000 ** 2, "mib": 1024 ** 2,
     }
-    for amount, unit in re.findall(r"\b(\d+(?:[,]\d{3})*(?:\.\d+)?)\s*(bytes?|[km](?:i?b)?|b)\b", s):
-        reported_bytes = float(amount.replace(",", "")) * unit_bytes[unit]
+    units = r"[a-z]*(?:bytes?|bits?)|[kmgtpezy](?:i?b)?|b"
+    size = rf"\b(\d+(?:,\d{{3}})*(?:\.\d+)?)(?:\s*({units}))?\b"
+    for amount, unit in re.findall(size, s):
+        number = float(amount.replace(",", ""))
+        if not unit:
+            if number == expected_bytes:
+                return True
+            continue
+        if unit not in unit_bytes:
+            continue
+        reported_bytes = number * unit_bytes[unit]
         if abs(reported_bytes - expected_bytes) <= 0.05 * expected_bytes:
             return True
-    return bool(re.search(r"\b4194304\b", s))
+    return False
 
 
 def setup_ops_03_service_audit(ws):

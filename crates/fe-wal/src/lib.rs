@@ -102,6 +102,20 @@ pub enum WalRecord {
         return_line: String,
         blocked_risk: Option<RiskLevel>,
     },
+    // Append new variants to keep existing postcard discriminants stable.
+    CodeCheck {
+        task_id: String,
+        step_seq: u32,
+    },
+    CompletionReview {
+        task_id: String,
+        turn: u32,
+        error: Option<String>,
+    },
+    BugReproduced {
+        task_id: String,
+        policy_hash: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -391,7 +405,8 @@ pub fn analyze_recovery(entries: &[WalEntry], task_id: &str) -> RecoveryPlan {
                 ..
             } if tid == task_id => {
                 if *approved {
-                    if let Some(step) = open_steps.get_mut(step_seq) {
+                    if let Some(step) = open_steps.get_mut(step_seq)
+                        .filter(|step| step.action == RecoveryAction::SuspendForApproval) {
                         step.action = RecoveryAction::Retry;
                     }
                 }

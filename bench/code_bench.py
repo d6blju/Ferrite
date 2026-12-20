@@ -399,7 +399,7 @@ def main():
                 "    7070\n"
                 ">>>END\n"
                 "===\n"
-                "patch src/lib.rs base=v2\n"
+                "patch src/lib.rs base=v2 check=build\n"
                 "<<<SEARCH\n"
                 "    9090\n"
                 "===REPLACE\n"

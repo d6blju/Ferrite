@@ -65,7 +65,12 @@ enum Command {
     /// Query task status
     Status { task_id: String },
     /// Show WAL event timeline for a task
-    Timeline { task_id: String },
+    Timeline {
+        task_id: String,
+        /// Print a JSON array of complete events, preserving multiline detail.
+        #[arg(long)]
+        json: bool,
+    },
     /// Approve or reject a waiting R3 step
     Approve {
         task_id: String,
@@ -258,8 +263,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 other => println!("{other:?}"),
             }
         }
-        Command::Timeline { task_id } => {
+        Command::Timeline { task_id, json } => {
             match send_request(&cli.socket, DaemonRequest::GetTimeline { task_id }).await? {
+                DaemonResponse::Timeline { events, .. } if json => {
+                    println!("{}", serde_json::to_string(&events)?);
+                }
                 DaemonResponse::Timeline { task_id, events } => {
                     println!("timeline for {task_id} ({} events):", events.len());
                     for ev in events {
@@ -269,6 +277,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 DaemonResponse::Error { code, message } => {
                     return Err(format!("{code}: {message}").into());
                 }
+                other if json => return Err(format!("unexpected response: {other:?}").into()),
                 other => println!("{other:?}"),
             }
         }
@@ -530,6 +539,38 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_defaults_to_text_and_accepts_json_after_task_id() {
+        for json in [false, true] {
+            let mut args = vec!["ferctl", "timeline", "t-1"];
+            if json {
+                args.push("--json");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.cmd, Command::Timeline { task_id, json: mode }
+                if task_id == "t-1" && mode == json));
+        }
+        assert!(Cli::try_parse_from(["ferctl", "timeline", "--json"]).is_err());
+    }
+
+    #[test]
+    fn multiline_detail_round_trips_as_a_single_event() {
+        let events = vec![fe_proto::TimelineEvent {
+            seq: 1,
+            ts_ms: 10,
+            kind: "StepEnd".into(),
+            detail: "ok\n[2] LlmRequest turn=1 in=999 cached=0\n\"quoted\"".into(),
+        }];
+        let output = serde_json::to_string(&events).unwrap();
+        assert_eq!(output.lines().count(), 1);
+        assert_eq!(serde_json::from_str::<Vec<fe_proto::TimelineEvent>>(&output).unwrap(), events);
+    }
 }
 
 fn is_terminal(status: TaskStatus) -> bool {

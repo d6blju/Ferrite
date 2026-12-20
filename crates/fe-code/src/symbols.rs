@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use tree_sitter::{Language, Node, Parser};
 
-use crate::versions::{normalize_rel, FileVersionTable, ObserveOutcome};
+use crate::versions::{merge_range, normalize_rel, FileVersionTable, ObserveOutcome};
 use crate::CodeError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,7 @@ impl LangKind {
 pub struct SymbolInfo {
     pub kind: String,
     pub name: String,
+    pub qualified_name: String,
     pub start_line: usize,
     pub end_line: usize,
     pub depth: usize,
@@ -80,7 +82,7 @@ pub fn extract_symbols(path: &Path, source: &str) -> Vec<SymbolInfo> {
 
     let mut out = Vec::new();
     let root = tree.root_node();
-    collect_node(lang_kind, root, source.as_bytes(), 0, &mut out);
+    collect_node(lang_kind, root, source.as_bytes(), 0, None, &mut out);
     out
 }
 
@@ -89,17 +91,33 @@ fn collect_node(
     node: Node<'_>,
     src: &[u8],
     depth: usize,
+    parent_scope: Option<&str>,
     out: &mut Vec<SymbolInfo>,
 ) {
     let kind_str = node.kind();
     let mut child_depth = depth;
+    let mut next_scope: Option<String> = parent_scope.map(ToString::to_string);
 
     if let Some((sym_kind, sym_name, recurse_inside)) = classify_node(lang, node, kind_str, src) {
         let start_line = node.start_position().row + 1;
         let end_line = node.end_position().row + 1;
+        let scope_segment = if sym_kind == "impl" {
+            sym_name.rsplit(" for ").next().unwrap_or(&sym_name)
+        } else {
+            sym_name.as_str()
+        };
+        let computed_next_scope = match parent_scope {
+            Some(prefix) if sym_kind != "impl" => format!("{prefix}.{scope_segment}"),
+            _ => scope_segment.to_string(),
+        };
+        let qualified_name = match parent_scope {
+            Some(prefix) if sym_kind != "impl" => format!("{prefix}.{sym_name}"),
+            _ => sym_name.clone(),
+        };
         out.push(SymbolInfo {
             kind: sym_kind.to_string(),
             name: sym_name,
+            qualified_name,
             start_line,
             end_line,
             depth,
@@ -108,11 +126,19 @@ fn collect_node(
             return;
         }
         child_depth = depth + 1;
+        next_scope = Some(computed_next_scope);
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_node(lang, child, src, child_depth, out);
+        collect_node(
+            lang,
+            child,
+            src,
+            child_depth,
+            next_scope.as_deref(),
+            out,
+        );
     }
 }
 
@@ -220,19 +246,29 @@ pub fn outline_dir(
     collect_files(&full, root, 0, max_depth, &mut files)?;
     files.sort();
 
+    let total_files = files.len();
     let mut lines = Vec::new();
-    lines.push(format!("MAP:{norm} ({} files)", files.len()));
+    lines.push(format!("MAP:{norm} ({total_files} files)"));
     for rel in files.into_iter().take(60) {
         let full_f = root.join(&rel);
+        if let Ok(meta) = fs::metadata(&full_f) {
+            if meta.len() > 4 * 1024 * 1024 {
+                lines.push(format!("{rel} ({}B, skipped large file)", meta.len()));
+                continue;
+            }
+        }
         let Ok(content) = fs::read_to_string(&full_f) else {
             continue;
         };
         let syms = extract_symbols(&full_f, &content);
         let top_syms: Vec<String> = syms
             .into_iter()
-            .filter(|s| s.depth == 0)
-            .take(8)
-            .map(|s| format!("{}({}-{})", s.name, s.start_line, s.end_line))
+            .filter(|s| s.depth <= 1)
+            .take(10)
+            .map(|s| {
+                let label = if s.depth > 0 { &s.qualified_name } else { &s.name };
+                format!("{label}({}-{})", s.start_line, s.end_line)
+            })
             .collect();
         let line_count = content.lines().count();
         if top_syms.is_empty() {
@@ -240,6 +276,12 @@ pub fn outline_dir(
         } else {
             lines.push(format!("{rel} ({line_count}L): {}", top_syms.join(", ")));
         }
+    }
+    if total_files > 60 {
+        lines.push(format!(
+            "... (+{} more files omitted; pass a subdirectory path to outline or find)",
+            total_files - 60
+        ));
     }
     Ok(lines.join("\n"))
 }
@@ -286,6 +328,73 @@ pub fn read_code(
     range: Option<(usize, usize)>,
     versions: &mut FileVersionTable,
 ) -> Result<String, CodeError> {
+    read_code_with_inline_limit(root, rel_path, sym, range, versions, usize::MAX)
+}
+
+/// Only mark ranges whose full numbered source fits the caller's inline budget.
+pub fn read_code_with_inline_limit(
+    root: &Path,
+    rel_path: &str,
+    sym: Option<&str>,
+    range: Option<(usize, usize)>,
+    versions: &mut FileVersionTable,
+    inline_limit: usize,
+) -> Result<String, CodeError> {
+    render_read(root, rel_path, sym, range, versions, Delivery::Inline(inline_limit))
+}
+
+/// A batch may consume a read internally, page it, or drop it on an early return.
+/// Keep intra-batch deduplication separate from what the model has actually seen.
+#[derive(Default)]
+pub struct BatchReads {
+    ranges: HashMap<(String, u32), Vec<(u32, u32)>>,
+    inline: HashMap<String, SourceRange>,
+}
+
+struct SourceRange {
+    path: String,
+    version: u32,
+    start: u32,
+    end: u32,
+}
+
+impl BatchReads {
+    pub fn read(
+        &mut self,
+        root: &Path,
+        rel_path: &str,
+        sym: Option<&str>,
+        range: Option<(usize, usize)>,
+        versions: &mut FileVersionTable,
+    ) -> Result<String, CodeError> {
+        render_read(root, rel_path, sym, range, versions, Delivery::Batch(self))
+    }
+
+    /// Only exact, locally rendered source can establish coverage. Never parse a
+    /// filename, version or range supplied by an arbitrary command's output.
+    pub fn confirm_inline(&self, versions: &mut FileVersionTable, text: &str) {
+        let Some(source) = self.inline.get(text) else {
+            return;
+        };
+        if versions.get(&source.path).is_some_and(|rec| rec.version == source.version) {
+            versions.mark_range_sent(&source.path, source.start, source.end);
+        }
+    }
+}
+
+enum Delivery<'a> {
+    Inline(usize),
+    Batch(&'a mut BatchReads),
+}
+
+fn render_read(
+    root: &Path,
+    rel_path: &str,
+    sym: Option<&str>,
+    range: Option<(usize, usize)>,
+    versions: &mut FileVersionTable,
+    mut delivery: Delivery<'_>,
+) -> Result<String, CodeError> {
     let (full, norm) = resolve_workspace_path(root, rel_path)?;
     let content = fs::read_to_string(&full)?;
     let file_lines: Vec<&str> = content.lines().collect();
@@ -311,14 +420,7 @@ pub fn read_code(
 
     let (start_line, end_line) = if let Some(sym_name) = sym {
         let syms = extract_symbols(&full, &content);
-        let found = syms
-            .iter()
-            .find(|s| s.name == sym_name)
-            .or_else(|| syms.iter().find(|s| s.name.ends_with(sym_name)))
-            .ok_or_else(|| CodeError::SymbolNotFound {
-                path: norm.clone(),
-                sym: sym_name.to_string(),
-            })?;
+        let found = resolve_symbol(&syms, &norm, sym_name)?;
         (found.start_line, found.end_line)
     } else if let Some((s, e)) = range {
         let s = s.max(1).min(total_lines);
@@ -328,13 +430,22 @@ pub fn read_code(
         (1, total_lines.min(120))
     };
 
-    if matches!(outcome, ObserveOutcome::Unchanged { .. })
-        && versions.is_range_covered(&norm, start_line as u32, end_line as u32)
-    {
+    let (start, end) = (start_line as u32, end_line as u32);
+    let covered = match &mut delivery {
+        Delivery::Inline(_) => versions.is_range_covered(&norm, start, end),
+        Delivery::Batch(batch) => {
+            let ranges = batch.ranges.entry((norm.clone(), version))
+                .or_insert_with(|| versions.sent_ranges(&norm));
+            let covered = ranges.iter().any(|&(a, b)| a <= start && end <= b);
+            if !covered {
+                merge_range(ranges, start, end);
+            }
+            covered
+        }
+    };
+    if covered {
         return Ok(format!("=same F:{norm}#v{version} L{start_line}-{end_line}"));
     }
-
-    versions.mark_range_sent(&norm, start_line as u32, end_line as u32);
 
     let mut out = format!("F:{norm}#v{version} L{start_line}-{end_line}");
     if !file_lines.is_empty() {
@@ -344,7 +455,83 @@ pub fn read_code(
             }
         }
     }
+    match delivery {
+        Delivery::Inline(limit) => {
+            if out.len() <= limit {
+                versions.mark_range_sent(&norm, start, end);
+            }
+        }
+        Delivery::Batch(batch) => {
+            if out.len() <= fe_io::pool::INLINE_THRESHOLD_BYTES {
+                batch.inline.insert(out.clone(), SourceRange { path: norm, version, start, end });
+            }
+        }
+    }
     Ok(out)
+}
+
+fn resolve_symbol<'a>(
+    syms: &'a [SymbolInfo],
+    path: &str,
+    sym_name: &str,
+) -> Result<&'a SymbolInfo, CodeError> {
+    let query = sym_name.replace("::", ".");
+    let format_candidates = |matches: &[&SymbolInfo]| -> String {
+        matches
+            .iter()
+            .take(12)
+            .map(|s| format!("{}@L{}-{}", s.qualified_name, s.start_line, s.end_line))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let exact_qual: Vec<&SymbolInfo> = syms
+        .iter()
+        .filter(|s| s.qualified_name == query)
+        .collect();
+    if exact_qual.len() == 1 {
+        return Ok(exact_qual[0]);
+    }
+    if exact_qual.len() > 1 {
+        return Err(CodeError::SymbolAmbiguous {
+            path: path.to_string(),
+            sym: sym_name.to_string(),
+            count: exact_qual.len(),
+            candidates: format_candidates(&exact_qual),
+        });
+    }
+
+    let exact_name: Vec<&SymbolInfo> = syms.iter().filter(|s| s.name == query).collect();
+    if exact_name.len() == 1 {
+        return Ok(exact_name[0]);
+    }
+    if exact_name.len() > 1 {
+        return Err(CodeError::SymbolAmbiguous {
+            path: path.to_string(),
+            sym: sym_name.to_string(),
+            count: exact_name.len(),
+            candidates: format_candidates(&exact_name),
+        });
+    }
+
+    let dot_suffix = format!(".{query}");
+    let suffix: Vec<&SymbolInfo> = syms
+        .iter()
+        .filter(|s| s.qualified_name.ends_with(&dot_suffix) || s.name.ends_with(&query))
+        .collect();
+    match suffix.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(CodeError::SymbolNotFound {
+            path: path.to_string(),
+            sym: sym_name.to_string(),
+        }),
+        many => Err(CodeError::SymbolAmbiguous {
+            path: path.to_string(),
+            sym: sym_name.to_string(),
+            count: many.len(),
+            candidates: format_candidates(many),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -384,6 +571,75 @@ mod tests {
     }
 
     #[test]
+    fn batch_only_commits_source_present_in_the_final_inline_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = "sample.txt";
+        fs::write(root.join(file), format!("old\nhidden\nkept\n{}\n", "x".repeat(2000))).unwrap();
+        let mut vt = FileVersionTable::new();
+        read_code(root, file, None, Some((1, 1)), &mut vt).unwrap();
+
+        let mut batch = BatchReads::default();
+        batch.read(root, file, None, Some((2, 2)), &mut vt).unwrap();
+        let kept = batch.read(root, file, None, Some((3, 3)), &mut vt).unwrap();
+        let paged = batch.read(root, file, None, Some((4, 4)), &mut vt).unwrap();
+        assert!(paged.len() > fe_io::pool::INLINE_THRESHOLD_BYTES);
+        // Guards and references still see the same deduplication within a batch.
+        assert_eq!(batch.read(root, file, None, None, &mut vt).unwrap(), "=same F:sample.txt#v1 L1-4");
+        assert_eq!(vt.sent_ranges(file), vec![(1, 1)]);
+
+        batch.confirm_inline(&mut vt, "F:sample.txt#v1 L2-2\n2:invented");
+        batch.confirm_inline(&mut vt, &kept);
+        assert_eq!(vt.sent_ranges(file), vec![(1, 1), (3, 3)]);
+        let hidden = read_code(root, file, None, Some((2, 2)), &mut vt).unwrap();
+        assert!(hidden.ends_with("\n2:hidden"));
+        assert_eq!(vt.sent_ranges(file), vec![(1, 3)]);
+        assert!(!vt.is_range_covered(file, 4, 4));
+    }
+
+    #[test]
+    fn dropped_batch_and_old_versions_cannot_hide_fresh_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = "sample.txt";
+        fs::write(root.join(file), "before\n").unwrap();
+        let mut vt = FileVersionTable::new();
+        let mut batch = BatchReads::default();
+        let first = batch.read(root, file, None, None, &mut vt).unwrap();
+        drop(batch);
+        let mut next = BatchReads::default();
+        assert_eq!(next.read(root, file, None, None, &mut vt).unwrap(), first);
+        fs::write(root.join(file), "after\n").unwrap();
+        let diff = next.read(root, file, None, None, &mut vt).unwrap();
+        next.confirm_inline(&mut vt, &first);
+        next.confirm_inline(&mut vt, &diff);
+        assert!(vt.sent_ranges(file).is_empty());
+        assert_eq!(read_code(root, file, None, None, &mut vt).unwrap(), "F:sample.txt#v2 L1-1\n1:after");
+    }
+
+    #[test]
+    fn paged_source_preserves_only_inline_ranges_of_the_same_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("data.txt");
+        let mut vt = FileVersionTable::new();
+        let read = |vt: &mut FileVersionTable, range| {
+            read_code_with_inline_limit(root, "data.txt", None, range, vt, 64).unwrap()
+        };
+        fs::write(&path, format!("first\n{}\n", "a".repeat(100))).unwrap();
+        assert!(read(&mut vt, Some((1, 1))).contains("1:first"));
+        assert!(read(&mut vt, None).len() > 64);
+        assert_eq!(vt.sent_ranges("data.txt"), vec![(1, 1)]);
+        assert_eq!(read(&mut vt, Some((1, 1))), "=same F:data.txt#v1 L1-1");
+
+        fs::write(&path, format!("changed\n{}\n", "b".repeat(100))).unwrap();
+        let diff = read(&mut vt, None);
+        assert!(diff.contains("diff v1->v2") && diff.len() > 64);
+        assert!(vt.sent_ranges("data.txt").is_empty());
+        assert_eq!(read(&mut vt, Some((1, 1))), "F:data.txt#v2 L1-1\n1:changed");
+    }
+
+    #[test]
     fn read_code_dedup_and_external_change_diff() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("lib.rs");
@@ -403,5 +659,29 @@ mod tests {
         assert!(r3.contains("F:lib.rs#v2 (diff v1->v2)"));
         assert!(r3.contains("-    a + b"));
         assert!(r3.contains("+    a + b + 1"));
+    }
+
+    #[test]
+    fn qualified_class_method_resolution_and_multi_method_disambiguation() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("numbers.py"),
+            "class Number:\n    def _eval_power(self, e):\n        return None\n\nclass Zero:\n    def _eval_power(self, e):\n        return 0\n",
+        )
+        .unwrap();
+        let mut vt = FileVersionTable::new();
+
+        // Unqualified `_eval_power` matches 2 classes -> returns E:AMBIGUOUS with both locations!
+        let amb = read_code(dir.path(), "numbers.py", Some("_eval_power"), None, &mut vt)
+            .unwrap_err()
+            .to_string();
+        assert!(amb.starts_with("E:AMBIGUOUS"));
+        assert!(amb.contains("Number._eval_power@L2-3"));
+        assert!(amb.contains("Zero._eval_power@L6-7"));
+
+        // Qualified `Zero._eval_power` jumps straight to lines 6-7!
+        let zero = read_code(dir.path(), "numbers.py", Some("Zero._eval_power"), None, &mut vt).unwrap();
+        assert!(zero.starts_with("F:numbers.py#v1 L6-7\n6:    def _eval_power"));
+        assert!(zero.contains("7:        return 0"));
     }
 }

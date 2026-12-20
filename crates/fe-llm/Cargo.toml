@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 fe-ctx = { path = "../fe-ctx" }
+fe-dsl = { path = "../fe-dsl" }
+fe-proto = { path = "../fe-proto" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

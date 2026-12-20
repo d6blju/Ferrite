@@ -81,18 +81,34 @@ pub fn parse_check_output(
     passed: bool,
     pool: &mut HandlePool,
 ) -> Result<CheckOutcome, CodeError> {
-    let handle = match pool.ingest(raw)? {
-        IngestResult::Inline(_) => None,
-        IngestResult::Paged(p) => Some(p.handle),
+    let (inline, handle) = match pool.ingest(raw)? {
+        IngestResult::Inline(text) => (Some(text), None),
+        IngestResult::Paged(p) => (None, Some(p.handle)),
     };
 
     if passed {
-        let summary = raw
-            .lines()
-            .rev()
-            .find(|l| l.contains("test result:") || l.contains("passed") || l.trim() == "ok")
-            .map(|l| l.trim().to_string())
-            .unwrap_or_else(|| "check passed".to_string());
+        // unittest discovery can exit successfully even when the suite was empty.
+        let mut counts = raw.lines().filter_map(|line| {
+            let mut fields = line.trim().strip_prefix("Ran ")?.split_whitespace();
+            let count = fields.next()?.parse::<usize>().ok()?;
+            matches!(fields.next()?, "test" | "tests").then_some(count)
+        }).peekable();
+        if counts.peek().is_some() && counts.all(|count| count == 0) {
+            return Ok(CheckOutcome {
+                passed: false,
+                compact_text: "E:NO_TESTS Ran zero tests. Check discovery or run explicit assertions.".into(),
+                handle,
+            });
+        }
+        // Short probes often print individual outcomes. A bare exit code loses
+        // those observations and causes the model to rerun the same check.
+        let summary = match inline.as_deref().map(str::trim) {
+            Some("") => "check passed",
+            Some(text) => text,
+            None => raw.lines().rev()
+                .find(|line| line.len() <= 256 && line.contains("test result:"))
+                .unwrap_or("exit=0; see output handle"),
+        };
         return Ok(CheckOutcome {
             passed: true,
             compact_text: format!("ok {summary}"),
@@ -110,7 +126,16 @@ pub fn parse_check_output(
             .take(6)
             .collect();
         let snippet: Vec<&str> = tail.into_iter().rev().collect();
-        let mut text = format!("E:CHECK_FAILED\n{}", snippet.join("\n"));
+        let mut text = String::from("E:CHECK_FAILED\n");
+        // unittest prints one traceback per failure. The tail alone often says
+        // only "ValueError not raised", losing the link to the tests just read.
+        for header in raw.lines().filter(|line| {
+            line.starts_with("FAIL: ") || line.starts_with("ERROR: ")
+        }).take(8) {
+            text.extend(header.chars().take(100));
+            text.push('\n');
+        }
+        text.push_str(&snippet.join("\n"));
         if let Some(h) = &handle {
             text.push_str(&format!("\n{h}"));
         }
@@ -323,6 +348,47 @@ pub fn detect_check_command(root: &Path, kind: &str) -> Result<String, CodeError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passing_probe_keeps_short_observations_and_pages_large_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = HandlePool::open(dir.path()).unwrap();
+        let result = parse_check_output("valid: passed\ninvalid: unexpected value\n", true, &mut pool).unwrap();
+        assert_eq!(result.compact_text, "ok valid: passed\ninvalid: unexpected value");
+        let large = parse_check_output(&"x".repeat(4096), true, &mut pool).unwrap();
+        assert!(large.handle.is_some());
+        assert!(large.compact_text.len() < 100);
+    }
+
+    #[test]
+    fn unittest_keeps_multiple_failure_names_with_the_last_assertion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = HandlePool::open(dir.path()).unwrap();
+        let raw = format!(
+            "FAIL: test_first (Suite)\n{}\nERROR: test_next (Suite)\nTraceback:\n  File ...\n  self.assertEqual(a, b)\nAssertionError: 1 != 2\n---\nRan 3 tests\nFAILED (failures=1, errors=1)",
+            "x".repeat(2000)
+        );
+        let result = parse_check_output(&raw, false, &mut pool).unwrap();
+        assert!(!result.passed);
+        assert!(result.compact_text.contains("FAIL: test_first"));
+        assert!(result.compact_text.contains("ERROR: test_next"));
+        assert!(result.compact_text.contains("AssertionError: 1 != 2"));
+        assert!(result.compact_text.len() < 400);
+        assert!(result.handle.is_some());
+    }
+
+    #[test]
+    fn empty_unittest_discovery_is_not_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = HandlePool::open(dir.path()).unwrap();
+        let empty = "Ran 0 tests in 0.000s\n\nOK";
+        let result = parse_check_output(empty, true, &mut pool).unwrap();
+        assert!(!result.passed);
+        assert!(result.compact_text.starts_with("E:NO_TESTS"));
+        for output in ["", "Ran 1 test in 0.001s\nRan 0 tests in 0.000s\nOK"] {
+            assert!(parse_check_output(output, true, &mut pool).unwrap().passed);
+        }
+    }
 
     #[test]
     fn parse_rustc_with_dedup_plus_tsc_go_pytest() {

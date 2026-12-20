@@ -44,7 +44,7 @@ fn decode(reply: &str) -> Option<PrimitiveCall> {
 
     match (name, args.len()) {
         ("exec", 1) => {
-            let command = args.remove("command")?;
+            let command = args.remove("command").or_else(|| args.remove("cmd"))?;
             let native = format!("exec {command}");
             if command.contains('\n') {
                 return super::python_check::parse(&native)?.ok();
@@ -72,8 +72,19 @@ fn decode(reply: &str) -> Option<PrimitiveCall> {
             sym: None,
             range: None,
         }),
+        ("read", 2) => {
+            let path = args.remove("path")?;
+            let (key, value) = args.into_iter().next()?;
+            if !matches!(key, "sym" | "range")
+                || path.contains(char::is_whitespace)
+                || value.contains(char::is_whitespace)
+            {
+                return None;
+            }
+            parse_primitive(&format!("read {path} {key}={value}")).ok()
+        }
         ("find", 2) => {
-            let pattern = single_line(args.remove("pattern")?)?;
+            let pattern = single_line(args.remove("pattern").or_else(|| args.remove("pat"))?)?;
             let kind = args.remove("kind")?;
             if !matches!(kind, "def" | "ref" | "text") {
                 return None;
@@ -92,6 +103,7 @@ fn decode(reply: &str) -> Option<PrimitiveCall> {
             Some(PrimitiveCall::FindCode {
                 pattern: pattern.into(),
                 kind: kind.into(),
+                path: None,
             })
         }
         ("patch", 3..=5) => patch(args),
@@ -172,6 +184,11 @@ mod tests {
                 "exec R2 cat file.py 2>&1",
             ),
             ("read", vec![("path", "main.rs")], "read main.rs"),
+            ("read", vec![("path", "main.rs"), ("sym", "parse")], "read main.rs sym=parse"),
+            ("read", vec![("range", "1-30"), ("path", "main.rs")], "read main.rs range=1-30"),
+            ("exec", vec![("cmd", "grep -n render main.rs")], "exec R0 grep -n render main.rs"),
+            ("exec", vec![("cmd", "[R2] cat f")], "exec R2 cat f"),
+            ("find", vec![("pat", "render"), ("kind", "def")], "find render kind=def"),
             (
                 "find",
                 vec![("kind", "def"), ("pattern", "def render")],
@@ -217,8 +234,15 @@ mod tests {
         for call in [
             format!("{read}\n{read}"),
             invocation("read", &[("path", "calc.py"), ("path", "other.py")]),
+            invocation("read", &[("path", "calc.py"), ("range", "bad")]),
+            invocation("read", &[("path", "calc.py"), ("sym", "calc range=1-30")]),
+            invocation("read", &[("path", "calc.py"), ("sym", "calc"), ("range", "1-30")]),
             invocation("exec", &[("command", "R0 cat calc.py\ncat other.py")]),
             invocation("exec", &[("command", "R0 @remote ls")]),
+            invocation("exec", &[("cmd", "R0 @remote ls")]),
+            invocation("exec", &[("cmd", "ls"), ("command", "ls")]),
+            invocation("exec", &[("cmd", "ls"), ("risk", "R2")]),
+            invocation("find", &[("pat", "a"), ("pattern", "b"), ("kind", "def")]),
             invocation("patch", &[("path", "calc.py")]),
         ] {
             assert!(parse(&format!("{CALLS_OPEN}\n{call}\n{CALLS_CLOSE}")).is_err(), "{call}");

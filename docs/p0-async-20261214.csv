@@ -1,0 +1,10 @@
+repeat,arm,turns,prompt_tokens,cached_tokens,output_tokens,elapsed_s,passed,deadline,completed,termination,artifact_present,passed_tests,tests,total_tokens,estimated_usd,first_saved_s,changes,multi_tool,output_limit,exec_first,exec_wait,multiline,distinct_requested,distinct_started,other_spawned,exec_spawned,exec_ok,exec_error,exec_timeout,exec_background,exec_deferred,exec_denied,exec_repeated,exec_retry_skipped,exec_approval_required,exec_interrupted,changed,unknown,longest_ms,over_2s,repeat_tail_tokens
+1,B,10,22198,20224,1242,120,False,True,False,deadline,False,0,5,23440,0.001101972,,0,0,0,,,,,,,,,,,,,,,,,,,,,,
+1,C1,11,41126,36992,1841,72.09,False,False,False,repeated,False,0,5,42967,0.001835676,,0,2,0,6,0,0,4,4,3,5,5,0,0,0,0,0,1,0,0,0,0,0,14610,5,12215
+1,C2,11,31715,29312,1143,18.147,False,False,False,repeated,False,0,5,32858,0.001134186,,0,0,0,11,0,0,8,8,0,10,7,3,0,0,0,0,1,0,0,0,0,0,1059,0,7280
+2,C1,12,32694,30208,1685,117.527,False,False,True,completed,True,4,5,34379,0.001474524,65.304,1,0,0,10,0,1,9,8,0,9,9,0,0,0,0,0,0,0,0,0,1,0,49429,2,0
+2,C2,6,15678,14080,672,28.347,False,False,False,repeated,False,0,5,16350,0.000685140,,0,0,0,6,0,0,4,4,0,5,5,0,0,0,0,0,1,0,0,0,0,0,12738,3,6726
+2,B,15,57063,53248,3004,103.833,False,False,False,repeated,False,0,5,60067,0.002534394,,0,0,0,,,,,,,,,,,,,,,,,,,,,,
+3,C2,15,61730,58112,2738,101.463,False,False,False,repeated,False,0,5,64468,0.002359836,,0,0,0,15,0,0,13,13,0,14,12,2,0,0,0,0,1,0,0,0,0,0,20598,11,12863
+3,B,12,38867,35328,1589,120,False,True,False,deadline,True,2,5,40456,0.001590234,34.053,1,0,0,,,,,,,,,,,,,,,,,,,,,,
+3,C1,11,30044,27904,1457,120,False,True,False,deadline,False,0,5,31501,0.001278912,,0,0,0,10,0,0,10,10,0,10,8,1,0,0,0,0,0,0,0,0,0,0,38550,2,0

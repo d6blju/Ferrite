@@ -5,6 +5,7 @@ pub mod classify;
 pub mod executor;
 pub mod guard;
 pub mod playbook;
+pub mod process;
 
 use thiserror::Error;
 

@@ -1,0 +1,7 @@
+index,repeat,arm,turns,prompt_tokens,cached_tokens,output_tokens,total_tokens,estimated_usd,elapsed_s,completed,passed,patch_bytes,fail_to_pass,pass_to_pass,multi_tool,output_limit,exec_spawned,exec_ok,exec_error,exec_repeated,exec_background,R0,R1,R2,R3,raised,long_r2_foreground
+0,1,B,32,197760,173952,2367,200127,0.024226884,55.823,False,False,0,0/1,0/32,1,0,,,,,,,,,,,
+1,1,C,64,294120,233088,6854,300974,0.058979976,433.544,False,False,0,0/1,0/32,20,0,0,0,0,0,0,0,0,0,0,0,0
+2,2,C,27,129754,101888,3358,133112,0.027281936,219.137,True,True,417,1/1,32/32,3,0,4,3,1,0,0,0,0,4,0,4,0
+3,2,B,30,180835,165248,2513,183348,0.018898616,59.733,False,False,0,0/1,0/32,0,0,,,,,,,,,,,
+4,3,B,46,324370,289664,3424,327794,0.036058088,79.1,False,False,0,0/1,0/32,1,0,,,,,,,,,,,
+5,3,C,30,141166,128896,3615,144781,0.018091612,145.304,False,False,0,0/1,0/32,5,0,13,12,1,1,0,3,0,10,0,10,0

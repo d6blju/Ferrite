@@ -9,4 +9,5 @@ fe-proto = { path = "../../crates/fe-proto" }
 fe-devices = { path = "../../crates/fe-devices" }
 fe-vm = { path = "../../crates/fe-vm" }
 clap.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

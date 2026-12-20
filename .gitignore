@@ -3,3 +3,5 @@ target/
 *.wal.*
 .ferrite/
 handles/
+bench/.local-p0/
+__pycache__/

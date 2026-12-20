@@ -101,21 +101,7 @@ impl FileVersionTable {
         let Some(rec) = self.records.get_mut(&key) else {
             return;
         };
-        let mut ranges = std::mem::take(&mut rec.sent_ranges);
-        ranges.push((start.min(end), start.max(end)));
-        ranges.sort_unstable();
-
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
-        for (s, e) in ranges {
-            if let Some(last) = merged.last_mut() {
-                if s <= last.1.saturating_add(1) {
-                    last.1 = last.1.max(e);
-                    continue;
-                }
-            }
-            merged.push((s, e));
-        }
-        rec.sent_ranges = merged;
+        merge_range(&mut rec.sent_ranges, start, end);
     }
 
     pub fn check_base(
@@ -196,6 +182,71 @@ impl FileVersionTable {
         }
     }
 
+    /// Re-mark inline source intervals that remain visible in retained Section ③ events
+    /// after a sliding-window fold.
+    pub fn retain_ranges_from_events(&mut self, events: &[String]) {
+        for ev in events {
+            if !ev.starts_with("O:") || !ev.contains('\n') {
+                continue;
+            }
+            let first_line = ev.lines().next().unwrap_or("");
+            let Some((_, f_tail)) = first_line.split_once(" F:") else {
+                continue;
+            };
+            let Some((path_ver, range_part)) = f_tail.split_once(" L") else {
+                continue;
+            };
+            let Some((path, ver_s)) = path_ver.rsplit_once("#v") else {
+                continue;
+            };
+            let Ok(ver) = ver_s.parse::<u32>() else {
+                continue;
+            };
+            let range_tok = range_part.split_whitespace().next().unwrap_or("");
+            let Some((start_s, end_s)) = range_tok.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (start_s.parse::<u32>(), end_s.parse::<u32>()) else {
+                continue;
+            };
+            let key = normalize_rel(path);
+            if self.records.get(&key).is_some_and(|rec| rec.version == ver) {
+                self.mark_range_sent(&key, start, end);
+            }
+        }
+    }
+
+    /// Restore a `FileVersion` record during WAL replay so daemon restarts keep
+    /// accurate file versions instead of resetting back to `v1`.
+    pub fn restore_from_wal(
+        &mut self,
+        rel_path: &str,
+        hash: &str,
+        version: u32,
+        sent_ranges: Vec<(u32, u32)>,
+        disk_content: Option<String>,
+    ) {
+        let key = normalize_rel(rel_path);
+        let snapshot = disk_content
+            .filter(|c| sha256_hex(c) == hash)
+            .unwrap_or_default();
+        let entry = self.records.entry(key.clone()).or_insert_with(|| FileRecord {
+            path: key,
+            hash: hash.to_string(),
+            version,
+            sent_ranges: Vec::new(),
+            snapshot: String::new(),
+            history: HashMap::new(),
+        });
+        entry.hash = hash.to_string();
+        entry.version = version;
+        entry.sent_ranges = sent_ranges;
+        if !snapshot.is_empty() {
+            entry.snapshot = snapshot.clone();
+            entry.history.insert(version, snapshot);
+        }
+    }
+
     /// Compact summary entries for Context Section ② `F:` register.
     pub fn summary_entries(&self) -> Vec<String> {
         let mut keys: Vec<&String> = self.records.keys().collect();
@@ -217,6 +268,19 @@ impl FileVersionTable {
             })
             .collect()
     }
+}
+
+pub(crate) fn merge_range(ranges: &mut Vec<(u32, u32)>, start: u32, end: u32) {
+    ranges.push((start.min(end), start.max(end)));
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, prev| {
+        if next.0 <= prev.1.saturating_add(1) {
+            prev.1 = prev.1.max(next.1);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 pub fn normalize_rel(p: &str) -> String {

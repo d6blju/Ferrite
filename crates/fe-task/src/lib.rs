@@ -8,6 +8,26 @@ use thiserror::Error;
 
 pub const POISON_THRESHOLD: u32 = 3;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verification {
+    NoEdits,
+    Required,
+    Checking(u32),
+    Passed,
+}
+
+impl Verification {
+    pub fn finish(&mut self, step: u32, outcome: StepOutcome) {
+        if *self == Self::Checking(step) {
+            *self = if outcome == StepOutcome::Ok { Self::Passed } else { Self::Required };
+        }
+    }
+
+    pub fn pending(self) -> bool {
+        matches!(self, Self::Required | Self::Checking(_))
+    }
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum TaskError {
     #[error("invalid state transition from {from} to {to}")]
@@ -30,6 +50,11 @@ pub struct TaskState {
     pub crash_counts: HashMap<String, u32>,
     pub summary: Option<String>,
     pub last_error: Option<String>,
+    pub verification: Verification,
+    pub last_edit_turn: u32,
+    pub last_check_turn: u32,
+    pending_check_step: Option<u32>,
+    pub last_check_error: Option<String>,
 }
 
 impl TaskState {
@@ -47,6 +72,11 @@ impl TaskState {
             crash_counts: HashMap::new(),
             summary: None,
             last_error: None,
+            verification: Verification::NoEdits,
+            last_edit_turn: 0,
+            last_check_turn: 0,
+            pending_check_step: None,
+            last_check_error: None,
         }
     }
 
@@ -79,6 +109,40 @@ impl TaskState {
         let seq = self.next_step_seq;
         self.next_step_seq += 1;
         seq
+    }
+
+    pub fn record_edit(&mut self) {
+        self.last_edit_turn = self.turns;
+        self.last_check_turn = 0;
+        self.pending_check_step = None;
+        self.last_check_error = None;
+        self.verification = Verification::Required;
+    }
+
+    pub fn begin_check(&mut self, step_seq: u32) {
+        self.last_check_turn = self.turns;
+        self.pending_check_step = Some(step_seq);
+        self.last_check_error = None;
+        if self.verification != Verification::NoEdits {
+            self.verification = Verification::Checking(step_seq);
+        }
+    }
+
+    /// Keep a bounded diagnostic tail only from the check we actually started.
+    /// A pre-edit probe must not impose a completion gate on a read-only task.
+    pub fn finish_check(&mut self, step: u32, outcome: StepOutcome, digest: &str) {
+        if self.pending_check_step != Some(step) {
+            return;
+        }
+        self.pending_check_step = None;
+        self.verification.finish(step, outcome);
+        if outcome != StepOutcome::Ok {
+            let mut start = digest.len().saturating_sub(768);
+            while !digest.is_char_boundary(start) {
+                start += 1;
+            }
+            self.last_check_error = Some(digest[start..].to_owned());
+        }
     }
 
     /// Record a step crash or OOM failure. Triggers `E:POISON@seq` at 3 occurrences.
@@ -129,13 +193,21 @@ impl TaskState {
                     max_step = max_step.max(*step_seq);
                     step_sigs.insert(*step_seq, cmd.clone());
                 }
+                WalRecord::FileVersion { task_id: tid, .. } if tid == task_id => {
+                    state.record_edit();
+                }
+                WalRecord::CodeCheck { task_id: tid, step_seq } if tid == task_id => {
+                    state.begin_check(*step_seq);
+                }
                 WalRecord::StepEnd {
                     task_id: tid,
                     step_seq,
                     outcome,
+                    digest,
                     ..
                 } if tid == task_id => {
                     closed_steps.insert(*step_seq);
+                    state.finish_check(*step_seq, *outcome, digest);
                     if *outcome == StepOutcome::Oom {
                         if let Some(sig) = step_sigs.get(step_seq) {
                             let _ = state.record_crash_or_oom(sig, *step_seq);
@@ -158,6 +230,9 @@ impl TaskState {
         }
 
         state.next_step_seq = max_step + 1;
+        if state.pending_recovery.iter().any(|step| step.idem_key.ends_with(":code")) {
+            state.verification = Verification::Required;
+        }
 
         if let Some(finished) = plan.finished_status {
             state.status = finished;
@@ -201,6 +276,70 @@ mod tests {
     use super::*;
     use fe_proto::{RiskLevel, Target};
     use fe_wal::WalLog;
+
+    #[test]
+    fn only_the_matching_check_can_verify_the_latest_patch_after_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = WalLog::open(dir.path().join("verify.wal")).unwrap();
+        let recover = |wal: &mut WalLog| {
+            let (entries, _) = wal.replay().unwrap();
+            TaskState::recover_from_wal(&entries, "t").unwrap().verification
+        };
+        let edit = |version| WalRecord::FileVersion {
+            task_id: "t".into(), path: "a".into(), hash: "h".into(), version, sent_ranges: vec![],
+        };
+        let end = |step_seq, outcome| WalRecord::StepEnd {
+            task_id: "t".into(), step_seq, rc: Some(0), handle: None,
+            digest: if outcome == StepOutcome::Ok { "ok check passed" } else { "E:TIMEOUT" }.into(),
+            outcome,
+        };
+        wal.append(WalRecord::TaskCreated { task_id: "t".into(), goal: "fix".into() }).unwrap();
+        assert_eq!(recover(&mut wal), Verification::NoEdits);
+        let reply = |turn| WalRecord::LlmResponse {
+            task_id: "t".into(), turn, response_text: "action".into(), output_tokens: 1,
+        };
+        wal.append(reply(24)).unwrap();
+        wal.append(edit(2)).unwrap();
+        wal.append(end(1, StepOutcome::Ok)).unwrap();
+        assert!(recover(&mut wal).pending());
+        wal.append(reply(26)).unwrap();
+        wal.append(WalRecord::CodeCheck { task_id: "t".into(), step_seq: 2 }).unwrap();
+        wal.append(end(3, StepOutcome::Ok)).unwrap();
+        assert!(recover(&mut wal).pending());
+        wal.append(end(2, StepOutcome::Ok)).unwrap();
+        assert_eq!(recover(&mut wal), Verification::Passed);
+        wal.append(reply(27)).unwrap();
+        let (entries, _) = wal.replay().unwrap();
+        let restored = TaskState::recover_from_wal(&entries, "t").unwrap();
+        assert_eq!((restored.last_edit_turn, restored.last_check_turn), (24, 26));
+        wal.append(edit(3)).unwrap();
+        assert!(recover(&mut wal).pending());
+        wal.append(WalRecord::CodeCheck { task_id: "t".into(), step_seq: 4 }).unwrap();
+        wal.append(end(4, StepOutcome::Timeout)).unwrap();
+        assert!(recover(&mut wal).pending());
+        let (entries, _) = wal.replay().unwrap();
+        let restored = TaskState::recover_from_wal(&entries, "t").unwrap();
+        assert_eq!(restored.last_check_error.as_deref(), Some("E:TIMEOUT"));
+    }
+
+    #[test]
+    fn failed_check_tail_is_bounded_and_invalidated() {
+        let mut task = TaskState::new("id", "probe");
+        task.begin_check(1);
+        task.finish_check(2, StepOutcome::Error, "unrelated");
+        assert!(task.last_check_error.is_none());
+        task.finish_check(1, StepOutcome::Error, &format!("{}rustc", "错".repeat(300)));
+        assert_eq!(task.verification, Verification::NoEdits);
+        let diagnostic = task.last_check_error.as_ref().unwrap();
+        assert!(diagnostic.len() <= 768 && diagnostic.ends_with("rustc"));
+        task.record_edit();
+        assert!(task.last_check_error.is_none());
+        task.begin_check(3);
+        task.finish_check(3, StepOutcome::Error, "bad");
+        task.begin_check(4);
+        task.finish_check(4, StepOutcome::Ok, "passed");
+        assert!(task.last_check_error.is_none());
+    }
 
     #[test]
     fn valid_and_invalid_transitions() {

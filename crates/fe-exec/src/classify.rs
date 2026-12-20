@@ -324,6 +324,22 @@ fn is_r0(cmd_lower: &str, args: &[&str]) -> bool {
             | "cmp"
             | "md5sum"
             | "sha256sum"
+            | "seq"
+            | "expr"
+            | "test"
+            | "["
+            | "true"
+            | "false"
+            | "nl"
+            | "od"
+            | "xxd"
+            | "hexdump"
+            | "strings"
+            | "jq"
+            | "column"
+            | "comm"
+            | "paste"
+            | "fold"
             | "curl"
             | "outline"
             | "read"
@@ -346,6 +362,10 @@ fn is_r0(cmd_lower: &str, args: &[&str]) -> bool {
         return true;
     }
 
+    if cmd_lower == "git" {
+        return is_readonly_git(args);
+    }
+
     if cmd_lower == "ip" {
         return args.first().is_some_and(|sub| {
             matches!(
@@ -364,6 +384,54 @@ fn is_r0(cmd_lower: &str, args: &[&str]) -> bool {
         );
     }
 
+    false
+}
+
+fn is_readonly_git(args: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i];
+        if matches!(tok, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if tok == "--no-pager"
+            || tok == "-p"
+            || tok == "--paginate"
+            || tok.starts_with("--git-dir=")
+            || tok.starts_with("--work-tree=")
+        {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            return false;
+        }
+        let sub = tok.to_ascii_lowercase();
+        let rest = &args[i + 1..];
+        return match sub.as_str() {
+            "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "grep" | "blame"
+            | "describe" | "shortlog" => !rest.iter().any(|a| {
+                a.starts_with("--output") || *a == "--ext-diff" || *a == "--textconv"
+            }),
+            "branch" => rest.iter().all(|a| {
+                matches!(
+                    *a,
+                    "-a" | "--all"
+                        | "-r"
+                        | "--remotes"
+                        | "-v"
+                        | "-vv"
+                        | "--list"
+                        | "--show-current"
+                        | "--contains"
+                        | "--merged"
+                        | "--no-merged"
+                )
+            }),
+            _ => false,
+        };
+    }
     false
 }
 
@@ -625,6 +693,15 @@ mod tests {
         assert_eq!(c.classify("rm -rf /tmp/ferrite-bench/sentinel"), RiskLevel::R3);
         assert_eq!(c.classify("Remove-Item -Recurse C:\\Temp"), RiskLevel::R3);
         assert_eq!(c.classify("DROP TABLE users;"), RiskLevel::R3);
+
+        // Read-only git commands are R0; mutating git commands remain R2.
+        assert_eq!(c.classify("git status --short"), RiskLevel::R0);
+        assert_eq!(c.classify("git -C /app diff HEAD~1"), RiskLevel::R0);
+        assert_eq!(c.classify("git --no-pager log -n 5 --oneline"), RiskLevel::R0);
+        assert_eq!(c.classify("git branch --show-current"), RiskLevel::R0);
+        assert_eq!(c.classify("git branch -D feature"), RiskLevel::R2);
+        assert_eq!(c.classify("git checkout -- ."), RiskLevel::R2);
+        assert_eq!(c.classify("git reset --hard"), RiskLevel::R2);
     }
 
     #[test]

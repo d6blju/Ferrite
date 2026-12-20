@@ -108,6 +108,14 @@ pub enum PrimitiveCall {
     FindCode {
         pattern: String,
         kind: String,
+        path: Option<String>,
+    },
+    WriteCode {
+        path: String,
+        base: Option<u32>,
+        content: String,
+        check: Option<String>,
+        check_cmd: Option<String>,
     },
     PatchCode {
         path: String,
@@ -181,7 +189,33 @@ impl PrimitiveCall {
                     format!("read {path}")
                 }
             }
-            Self::FindCode { pattern, kind } => format!("find {pattern} kind={kind}"),
+            Self::FindCode {
+                pattern,
+                kind,
+                path,
+            } => match path {
+                Some(p) => format!("find {pattern} kind={kind} path={p}"),
+                None => format!("find {pattern} kind={kind}"),
+            },
+            Self::WriteCode {
+                path,
+                base,
+                content,
+                check,
+                check_cmd,
+            } => {
+                let mut hdr = format!("write {path}");
+                if let Some(b) = base {
+                    hdr.push_str(&format!(" base=v{b}"));
+                }
+                if let Some(ck) = check {
+                    hdr.push_str(&format!(" check={ck}"));
+                }
+                if let Some(cc) = check_cmd {
+                    hdr.push_str(&format!(" cmd={cc}"));
+                }
+                format!("{hdr}\n<<<CONTENT\n{content}\n>>>END")
+            }
             Self::PatchCode {
                 path,
                 base,
@@ -241,6 +275,12 @@ pub fn parse_primitive(input: &str) -> Result<PrimitiveCall, DslError> {
         let joined = unfenced.join("\n");
         let prog = parse_batch(&joined)?;
         return Ok(PrimitiveCall::Batch(prog));
+    }
+
+    if let Some(rest) = line.strip_prefix("write") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_write_block(input);
+        }
     }
 
     if let Some(rest) = line.strip_prefix("patch") {
@@ -493,9 +533,15 @@ fn parse_find_code(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
         return Err(DslError::InvalidPrimitive(full.to_string()));
     };
     let mut kind = "ref".to_string();
+    let mut path = None;
     for tok in parts {
         if let Some(k) = tok.strip_prefix("kind=") {
             kind = k.to_string();
+        } else if let Some(p) = tok.strip_prefix("path=") {
+            if p.is_empty() {
+                return Err(DslError::InvalidPrimitive(full.to_string()));
+            }
+            path = Some(p.to_string());
         } else {
             return Err(DslError::InvalidPrimitive(full.to_string()));
         }
@@ -503,6 +549,7 @@ fn parse_find_code(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
     Ok(PrimitiveCall::FindCode {
         pattern: pattern.to_string(),
         kind,
+        path,
     })
 }
 
@@ -595,6 +642,85 @@ fn parse_patch_block(input: &str) -> Result<PrimitiveCall, DslError> {
         base,
         search,
         replace,
+        check,
+        check_cmd,
+    })
+}
+
+fn parse_write_block(input: &str) -> Result<PrimitiveCall, DslError> {
+    let raw_lines: Vec<&str> = input
+        .lines()
+        .filter(|l| !l.trim().starts_with("```"))
+        .collect();
+    let header_idx = raw_lines
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .ok_or_else(|| DslError::InvalidPrimitive(input.to_string()))?;
+    let header = raw_lines[header_idx].trim_start();
+    let rest = header
+        .strip_prefix("write")
+        .map(str::trim_start)
+        .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+
+    let (path, mut rest) = split_first_token(rest)
+        .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+    let mut base = None;
+    let mut check = None;
+    let mut check_cmd = None;
+    while let Some((tok, tail)) = split_first_token(rest) {
+        if let Some(command) = rest.trim_start().strip_prefix("cmd=") {
+            check_cmd = Some(command.trim_start().to_string());
+            break;
+        }
+        if let Some(b_str) = tok.strip_prefix("base=v").or_else(|| tok.strip_prefix("base=")) {
+            let parsed: u32 = b_str
+                .parse()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+            if base.replace(parsed).is_some() {
+                return Err(DslError::InvalidPrimitive(header.to_string()));
+            }
+            rest = tail;
+            continue;
+        }
+        let kind = tok
+            .strip_prefix("check=")
+            .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+        check = Some(kind.to_string());
+        rest = tail;
+    }
+    if check_cmd.is_some() && check.is_none() {
+        return Err(DslError::InvalidPrimitive(header.to_string()));
+    }
+
+    let body = &raw_lines[header_idx + 1..];
+    let c_idx = single_marker_index(body, "<<<CONTENT")?;
+    let e_idx = single_marker_index(body, ">>>END")?;
+    if c_idx >= e_idx {
+        return Err(DslError::InvalidPrimitive("malformed write markers".into()));
+    }
+    let continuation = &body[..c_idx];
+    if continuation.iter().any(|line| !line.trim().is_empty()) {
+        let command = check_cmd.as_mut().ok_or_else(invalid_patch_check)?;
+        for line in continuation {
+            command.push('\n');
+            command.push_str(line);
+        }
+        if !matches!(check.as_deref(), Some("test" | "build" | "lint"))
+            || !is_python_script_command(command)
+        {
+            return Err(invalid_patch_check());
+        }
+    } else if let Some(command) = &mut check_cmd {
+        *command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+
+    let content = body[c_idx + 1..e_idx].join("\n");
+    Ok(PrimitiveCall::WriteCode {
+        path: path.to_string(),
+        base,
+        content,
         check,
         check_cmd,
     })
@@ -812,8 +938,25 @@ mod tests {
         let fn_call = PrimitiveCall::FindCode {
             pattern: "check_token".into(),
             kind: "def".into(),
+            path: None,
         };
         assert_eq!(parse_primitive(&fn_call.to_dsl()).unwrap(), fn_call);
+
+        let fn_scoped = PrimitiveCall::FindCode {
+            pattern: "_eval_power".into(),
+            kind: "ref".into(),
+            path: Some("sympy/core".into()),
+        };
+        assert_eq!(parse_primitive(&fn_scoped.to_dsl()).unwrap(), fn_scoped);
+
+        let wr = PrimitiveCall::WriteCode {
+            path: "scripts/apply.vim".into(),
+            base: Some(1),
+            content: ":%s/old/new/g\n:wq".into(),
+            check: Some("test".into()),
+            check_cmd: Some("pytest -q".into()),
+        };
+        assert_eq!(parse_primitive(&wr.to_dsl()).unwrap(), wr);
 
         let pt = PrimitiveCall::PatchCode {
             path: "src/lib.rs".into(),

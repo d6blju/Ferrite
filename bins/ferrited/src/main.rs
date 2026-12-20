@@ -1,5 +1,7 @@
 mod deepseek_dsml;
 mod python_check;
+mod jobs;
+mod observe;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -8,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use fe_code::symbols::{resolve_workspace_path, LangKind};
+use fe_code::symbols::{read_code_with_inline_limit, resolve_workspace_path, BatchReads, LangKind};
 use fe_code::{
-    apply_patch, detect_check_command, find_in_workspace, outline_dir, parse_check_output,
-    read_code, EditBlock, FileVersionTable,
+    apply_patch, apply_write, detect_check_command, find_in_workspace_scoped, outline_dir,
+    parse_check_output, EditBlock, FileVersionTable,
 };
 use fe_browser::BrowserSession;
 use fe_ctx::{default_system_prefix, ContextManager};
@@ -23,7 +25,7 @@ use fe_dsl::{
     parse_batch_return, parse_primitive, BatchProgram, KeepValue, PrimitiveCall, ReturnReason,
 };
 use fe_exec::{
-    finalize_batch_return, BatchExecutor, BoxFuture, LocalShellRunner, PlaybookStore,
+    finalize_batch_return, BatchExecutor, BoxFuture, PlaybookStore,
     SafetyClassifier, StepRunOutput, StepRunner,
 };
 use fe_io::{HandlePool, IngestResult};
@@ -34,8 +36,8 @@ use fe_proto::{
 };
 use fe_sandbox::{apply_daemon_self_limit, PathGuard, WorkLayer, DAEMON_DEFAULT_MEM_BYTES};
 use fe_ssh::{SshError, SshPool};
-use fe_task::TaskState;
-use fe_wal::{IncompleteStep, RecoveryAction, WalEntry, WalLog, WalRecord};
+use fe_task::{TaskState, Verification};
+use fe_wal::{RecoveryAction, WalEntry, WalLog, WalRecord};
 use fe_win::{
     default_windows_dialog_tree, sanitize_pwsh_output, wrap_pwsh_command, UiaSession, WinError,
     WinRmClient,
@@ -53,6 +55,12 @@ enum LlmBackend {
     Deepseek,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq)]
+enum ToolMode {
+    Native,
+    Dsl,
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "ferrited", about = "Ferrite runtime daemon")]
 struct Cli {
@@ -64,6 +72,10 @@ struct Cli {
 
     #[arg(long, value_enum, default_value_t = LlmBackend::Mock)]
     llm: LlmBackend,
+
+    /// OpenAI-compatible clients default to native tools. Use dsl for legacy runs.
+    #[arg(long, value_enum)]
+    tool_mode: Option<ToolMode>,
 
     #[arg(long)]
     mock_script: Option<PathBuf>,
@@ -83,8 +95,34 @@ struct Cli {
     #[arg(long, value_parser = clap::value_parser!(u32).range(2..))]
     repeat_limit: Option<u32>,
 
+    /// Keep eligible local exec calls in the foreground for scheduling comparisons.
+    #[arg(long)]
+    sync_exec: bool,
+
+    /// Supervise already-authorized standalone local R2 jobs without parallel model actions.
+    #[arg(long, conflicts_with = "sync_exec")]
+    supervise_r2: bool,
+
+    /// Override the foreground grace period for a controlled async experiment.
+    #[arg(long, conflicts_with = "sync_exec", value_parser = clap::value_parser!(u64).range(1..))]
+    background_after_secs: Option<u64>,
+
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
+
+    /// Trusted executable outside the workspace. Exit zero to accept a task at done.
+    #[arg(long)]
+    acceptance_program: Option<PathBuf>,
+
+    /// Trusted small-sample verifier run before full acceptance.
+    #[arg(long, requires_all = ["candidate_path", "acceptance_program"])]
+    sample_program: Option<PathBuf>,
+    #[arg(long, requires = "sample_program")]
+    candidate_path: Option<PathBuf>,
+
+    /// Bug-fix tasks only. Exit 1 for the known defect before work and 0 after repair.
+    #[arg(long, requires = "acceptance_program")]
+    reproduction_program: Option<PathBuf>,
 }
 
 struct RuntimeState {
@@ -102,6 +140,7 @@ struct RuntimeState {
     uia_sessions: HashMap<String, UiaSession>,
     workspace: PathBuf,
     file_versions: HashMap<String, FileVersionTable>,
+    turn_wal_seqs: HashMap<String, HashMap<u32, u64>>,
     next_task_num: u64,
     max_event_tokens: usize,
     cmd_timeout_secs: u64,
@@ -109,10 +148,43 @@ struct RuntimeState {
 
 #[derive(Clone)]
 struct AppContext {
+    sample: Option<observe::Sample>,
+    supervise_r2: bool,
+    background_after_secs: Option<u64>,
+    sync_exec: bool,
     state: Arc<Mutex<RuntimeState>>,
     llm: Arc<dyn LlmClient>,
     repeat_limit: Option<u32>,
     allow_dsml: bool,
+    native_tools: bool,
+    acceptance_program: Option<PathBuf>,
+    reproduction: Option<Reproduction>,
+}
+
+#[derive(Clone)]
+struct Reproduction {
+    program: PathBuf,
+    regression: PathBuf,
+    policy_hash: String,
+}
+
+impl Reproduction {
+    fn fingerprint(&self) -> Result<String, std::io::Error> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for path in [&self.program, &self.regression] {
+            hash.update(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+            hash.update(Sha256::digest(std::fs::read(path)?));
+        }
+        Ok(hex::encode(hash.finalize()))
+    }
+
+    fn unchanged(&self) -> Result<(), String> {
+        if self.fingerprint().ok().as_ref() != Some(&self.policy_hash) {
+            return Err("E:VERIFIER_CHANGED".into());
+        }
+        Ok(())
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -125,6 +197,46 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let supports_native = matches!(cli.llm, LlmBackend::Openai | LlmBackend::Deepseek);
+    let native_tools = cli.tool_mode.map_or(supports_native, |m| m == ToolMode::Native);
+    if native_tools && !supports_native {
+        return Err("--tool-mode native requires --llm openai or deepseek".into());
+    }
+    let acceptance_program = cli.acceptance_program.as_ref()
+        .map(std::fs::canonicalize)
+        .transpose()?;
+    if let Some(path) = &acceptance_program {
+        if !path.is_file() || path.starts_with(cli.workspace.canonicalize()?) {
+            return Err("--acceptance-program must be a file outside the workspace".into());
+        }
+    }
+
+    let sample = if let Some(p) = &cli.sample_program {
+        let path = cli.candidate_path.clone().ok_or("missing candidate")?;
+        let program = p.canonicalize()?;
+        let root = cli.workspace.canonicalize()?;
+        if !program.is_file() || program.starts_with(&root) || Some(&program) == acceptance_program.as_ref()
+            || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) || path.as_os_str().is_empty() {
+            return Err("use a relative candidate and a separate external sample program".into());
+        }
+        std::fs::create_dir_all(&cli.data_dir)?;
+        let data = cli.data_dir.canonicalize()?;
+        if data.starts_with(root) { return Err("candidate storage requires external --data-dir".into()); }
+        Some(observe::Sample { path, program, data })
+    } else { None };
+
+    let reproduction = if let Some(path) = &cli.reproduction_program {
+        let program = path.canonicalize()?;
+        let regression = acceptance_program.clone().ok_or("missing --acceptance-program")?;
+        if !program.is_file() || program.starts_with(cli.workspace.canonicalize()?) || program == regression {
+            return Err("use a separate --reproduction-program outside the workspace".into());
+        }
+        let mut proof = Reproduction { program, regression, policy_hash: String::new() };
+        proof.policy_hash = proof.fingerprint()?;
+        Some(proof)
+    } else {
+        None
+    };
 
     let _daemon_cg = apply_daemon_self_limit(DAEMON_DEFAULT_MEM_BYTES);
 
@@ -152,10 +264,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let (tasks, contexts, next_task_num, total_completed_turns, unstarted_turns) =
-        recover_all_tasks(&entries);
+    let (
+        tasks,
+        contexts,
+        file_versions,
+        turn_wal_seqs,
+        next_task_num,
+        total_completed_turns,
+        unstarted_turns,
+    ) = recover_all_tasks(&entries, &cli.workspace, native_tools);
 
-    let llm: Arc<dyn LlmClient> = build_llm_client(&cli, total_completed_turns)?;
+    let llm: Arc<dyn LlmClient> = build_llm_client(&cli, total_completed_turns, native_tools)?;
 
     let to_resume: Vec<(String, Option<u32>)> = tasks
         .iter()
@@ -166,6 +285,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
 
+    for (id, _) in &to_resume {
+        let recorded = entries.iter().rev().find_map(|entry| match &entry.record {
+            WalRecord::BugReproduced { task_id, policy_hash } if task_id == id => Some(policy_hash),
+            _ => None,
+        });
+        if recorded != reproduction.as_ref().map(|p| &p.policy_hash) {
+            return Err("cannot resume with changed or missing reproduction policy".into());
+        }
+    }
     let dev_summary = devices.summary_lines();
     let mut contexts = contexts;
     for ctx in contexts.values_mut() {
@@ -186,7 +314,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         work_layers: HashMap::new(),
         uia_sessions: HashMap::new(),
         workspace: cli.workspace.clone(),
-        file_versions: HashMap::new(),
+        file_versions,
+        turn_wal_seqs,
         next_task_num,
         max_event_tokens: cli.max_event_tokens,
         cmd_timeout_secs: cli.cmd_timeout_secs,
@@ -196,7 +325,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         state,
         llm,
         repeat_limit: cli.repeat_limit,
-        allow_dsml: matches!(cli.llm, LlmBackend::Deepseek),
+        sync_exec: cli.sync_exec,
+        supervise_r2: cli.supervise_r2,
+        background_after_secs: cli.background_after_secs,
+        allow_dsml: !native_tools && matches!(cli.llm, LlmBackend::Deepseek),
+        native_tools,
+        acceptance_program,
+        sample,
+        reproduction,
     };
 
     for (task_id, unstarted_turn) in to_resume {
@@ -255,6 +391,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn build_llm_client(
     cli: &Cli,
     completed_turns: usize,
+    native_tools: bool,
 ) -> Result<Arc<dyn LlmClient>, Box<dyn std::error::Error>> {
     match cli.llm {
         LlmBackend::Mock => {
@@ -290,7 +427,7 @@ fn build_llm_client(
                 .base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-            Ok(Arc::new(OpenAiClient::new(api_key, model, base_url)))
+            Ok(Arc::new(OpenAiClient::new(api_key, model, base_url).with_native_tools(native_tools)))
         }
         LlmBackend::Deepseek => {
             let api_key = std::env::var("DEEPSEEK_API_KEY")
@@ -304,16 +441,21 @@ fn build_llm_client(
                 .base_url
                 .clone()
                 .unwrap_or_else(|| "https://api.deepseek.com/v1".to_string());
-            Ok(Arc::new(OpenAiClient::new(api_key, model, base_url)))
+            Ok(Arc::new(OpenAiClient::new(api_key, model, base_url)
+                .with_native_tools(native_tools).with_thinking_disabled(true)))
         }
     }
 }
 
 fn recover_all_tasks(
     entries: &[WalEntry],
+    workspace: &Path,
+    native_tools: bool,
 ) -> (
     HashMap<String, TaskState>,
     HashMap<String, ContextManager>,
+    HashMap<String, FileVersionTable>,
+    HashMap<String, HashMap<u32, u64>>,
     u64,
     usize,
     HashMap<String, u32>,
@@ -322,9 +464,17 @@ fn recover_all_tasks(
     let mut max_num = 0u64;
     let mut total_completed_turns = 0usize;
     let mut last_event_per_task: HashMap<String, &WalRecord> = HashMap::new();
+    let mut turn_wal_seqs: HashMap<String, HashMap<u32, u64>> = HashMap::new();
+    let mut last_ckpt_seqs: HashMap<String, u64> = HashMap::new();
 
     for e in entries {
         match &e.record {
+            // Reserve this ID even if the process died before TaskCreated.
+            WalRecord::BugReproduced { task_id, .. } => {
+                if let Some(n) = task_id.strip_prefix("t-").and_then(|s| s.parse::<u64>().ok()) {
+                    max_num = max_num.max(n);
+                }
+            }
             WalRecord::TaskCreated { task_id, .. } => {
                 task_ids.insert(task_id.clone());
                 if let Some(n) = task_id.strip_prefix("t-").and_then(|s| s.parse::<u64>().ok()) {
@@ -332,12 +482,26 @@ fn recover_all_tasks(
                 }
                 last_event_per_task.insert(task_id.clone(), &e.record);
             }
-            WalRecord::LlmResponse { task_id, .. } => {
+            WalRecord::LlmResponse { task_id, turn, .. } => {
                 total_completed_turns += 1;
+                turn_wal_seqs
+                    .entry(task_id.clone())
+                    .or_default()
+                    .insert(*turn, e.seq);
                 last_event_per_task.insert(task_id.clone(), &e.record);
+            }
+            WalRecord::Checkpoint {
+                task_id,
+                up_to_seq,
+                snapshot,
+            } => {
+                if fe_ctx::CheckpointSnapshot::deserialize_json(snapshot).is_some() {
+                    last_ckpt_seqs.insert(task_id.clone(), *up_to_seq);
+                }
             }
             WalRecord::StepBegin { task_id, .. }
             | WalRecord::StepEnd { task_id, .. }
+            | WalRecord::CompletionReview { task_id, error: Some(_), .. }
             | WalRecord::TaskFinished { task_id, .. } => {
                 last_event_per_task.insert(task_id.clone(), &e.record);
             }
@@ -345,8 +509,14 @@ fn recover_all_tasks(
         }
     }
 
+    let sys_prefix = if native_tools {
+        fe_llm::native_system_prefix()
+    } else {
+        default_system_prefix()
+    };
     let mut tasks = HashMap::new();
     let mut contexts = HashMap::new();
+    let mut file_versions = HashMap::new();
     let mut unstarted_turns = HashMap::new();
 
     for tid in task_ids {
@@ -354,7 +524,65 @@ fn recover_all_tasks(
             if let Some(WalRecord::LlmResponse { turn, .. }) = last_event_per_task.get(&tid) {
                 unstarted_turns.insert(tid.clone(), *turn);
             }
-            let ctx = ContextManager::rebuild_from_wal(default_system_prefix(), entries, &tid);
+            let ctx = ContextManager::rebuild_from_wal(sys_prefix, entries, &tid);
+            let ckpt_seq = last_ckpt_seqs.get(&tid).copied().unwrap_or(0);
+            let mut vt = FileVersionTable::new();
+            let mut has_files = false;
+            for entry in entries {
+                if let WalRecord::FileVersion {
+                    task_id,
+                    path,
+                    hash,
+                    version,
+                    sent_ranges,
+                } = &entry.record
+                {
+                    if task_id == &tid {
+                        has_files = true;
+                        let disk = resolve_workspace_path(workspace, path)
+                            .ok()
+                            .and_then(|(full, _)| std::fs::read_to_string(full).ok());
+                        let ranges = if entry.seq <= ckpt_seq {
+                            Vec::new()
+                        } else {
+                            sent_ranges.clone()
+                        };
+                        vt.restore_from_wal(path, hash, *version, ranges, disk);
+                    }
+                }
+            }
+            for item in ctx.current_files() {
+                if let Some((path, ver_tail)) = item.split_once("#v") {
+                    if (ver_tail == "1" || ver_tail.starts_with("1@")) && vt.get(path).is_none() {
+                        if let Ok((full, rel)) = resolve_workspace_path(workspace, path) {
+                            if let Ok(disk) = std::fs::read_to_string(full) {
+                                vt.observe(&rel, &disk);
+                                has_files = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for ev in ctx.events() {
+                if let Some((_, f_tail)) = ev.lines().next().unwrap_or("").split_once(" F:") {
+                    if let Some((path_ver, _)) = f_tail.split_once(" L") {
+                        if let Some((path, "1")) = path_ver.rsplit_once("#v") {
+                            if vt.get(path).is_none() {
+                                if let Ok((full, rel)) = resolve_workspace_path(workspace, path) {
+                                    if let Ok(disk) = std::fs::read_to_string(full) {
+                                        vt.observe(&rel, &disk);
+                                        has_files = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            vt.retain_ranges_from_events(ctx.events());
+            if has_files || !vt.summary_entries().is_empty() {
+                file_versions.insert(tid.clone(), vt);
+            }
             tasks.insert(tid.clone(), state);
             contexts.insert(tid, ctx);
         }
@@ -363,6 +591,8 @@ fn recover_all_tasks(
     (
         tasks,
         contexts,
+        file_versions,
+        turn_wal_seqs,
         max_num + 1,
         total_completed_turns,
         unstarted_turns,
@@ -411,6 +641,30 @@ async fn process_request(app: &AppContext, req: DaemonRequest) -> DaemonResponse
                 let task_id = format!("t-{}", st.next_task_num);
                 st.next_task_num += 1;
 
+                if let Some(proof) = &app.reproduction {
+                    if st.tasks.values().any(|t| t.status == TaskStatus::Running) {
+                        return DaemonResponse::Error { code: "E:BUSY".into(), message: "bug-fix worker busy".into() };
+                    }
+                    let timeout = Duration::from_secs(st.cmd_timeout_secs);
+                    let check = async {
+                        proof.unchanged()?;
+                        let status = verifier_exit(&proof.program, &st.workspace, timeout).await?;
+                        match status {
+                            Some(1) => Ok(()),
+                            Some(0) => Err("defect did not reproduce".into()),
+                            _ => Err("reproducer did not return an expected result".into()),
+                        }
+                    }.await;
+                    if let Err(message) = check {
+                        return DaemonResponse::Error { code: "E:REPRODUCTION".into(), message };
+                    }
+                    if let Err(e) = st.wal.append(WalRecord::BugReproduced {
+                        task_id: task_id.clone(), policy_hash: proof.policy_hash.clone(),
+                    }).and_then(|_| st.wal.sync()) {
+                        return DaemonResponse::Error { code: "E:WAL".into(), message: e.to_string() };
+                    }
+                }
+
                 if let Err(e) = st.wal.append(WalRecord::TaskCreated {
                     task_id: task_id.clone(),
                     goal: goal.clone(),
@@ -423,7 +677,12 @@ async fn process_request(app: &AppContext, req: DaemonRequest) -> DaemonResponse
 
                 let mut task = TaskState::new(&task_id, &goal);
                 let _ = task.transition(TaskStatus::Running);
-                let mut ctx = ContextManager::new(default_system_prefix(), &goal);
+                let sys_prefix = if app.native_tools {
+                    fe_llm::native_system_prefix()
+                } else {
+                    default_system_prefix()
+                };
+                let mut ctx = ContextManager::new(sys_prefix, &goal);
                 let _ = st.devices.reload();
                 ctx.checkpoint_mut().devices = st.devices.summary_lines();
                 if let Ok(wl) = WorkLayer::prepare(&st.data_dir, &task_id, persist) {
@@ -484,12 +743,24 @@ async fn process_request(app: &AppContext, req: DaemonRequest) -> DaemonResponse
                         message: format!("task {task_id} not found"),
                     };
                 }
-                let _ = st.wal.append(WalRecord::ApprovalState {
+                let entries = st.wal.replay().map(|(e, _)| e).unwrap_or_default();
+                let pending_step = fe_wal::analyze_recovery(&entries, &task_id).incomplete_steps
+                    .into_iter().find(|step| step.step_seq == step_seq
+                        && step.action == RecoveryAction::SuspendForApproval);
+                if st.tasks[&task_id].status != TaskStatus::WaitingApproval || pending_step.is_none() {
+                    return DaemonResponse::Error {
+                        code: "E:NOT_PENDING".into(),
+                        message: "no matching pending approval".into(),
+                    };
+                }
+                if let Err(e) = st.wal.append(WalRecord::ApprovalState {
                     task_id: task_id.clone(),
                     step_seq,
                     approved,
                     approver: approver.clone(),
-                });
+                }) {
+                    return DaemonResponse::Error { code: "E:WAL".into(), message: e.to_string() };
+                }
 
                 if !approved {
                     if let Some(task) = st.tasks.get_mut(&task_id) {
@@ -504,29 +775,12 @@ async fn process_request(app: &AppContext, req: DaemonRequest) -> DaemonResponse
                     let _ = st.wal.sync();
                     false
                 } else {
-                    let entries = st.wal.replay().map(|(e, _)| e).unwrap_or_default();
-                    let pending_step = entries.iter().rev().find_map(|e| match &e.record {
-                        WalRecord::StepBegin {
-                            task_id: tid,
-                            step_seq: seq,
-                            target,
-                            cmd,
-                            risk,
-                            idem_key,
-                        } if tid == &task_id && *seq == step_seq => Some(IncompleteStep {
-                            step_seq: *seq,
-                            target: target.clone(),
-                            cmd: cmd.clone(),
-                            risk: *risk,
-                            idem_key: idem_key.clone(),
-                            action: RecoveryAction::Retry,
-                        }),
-                        _ => None,
-                    });
                     if let Some(task) = st.tasks.get_mut(&task_id) {
                         let _ = task.transition(TaskStatus::Running);
-                        if let Some(ps) = pending_step {
-                            task.pending_recovery.push(ps);
+                        task.pending_recovery.retain(|s| s.step_seq != step_seq);
+                        if let Some(mut step) = pending_step {
+                            step.action = RecoveryAction::Retry;
+                            task.pending_recovery.push(step);
                         }
                     }
                     true
@@ -554,6 +808,9 @@ fn build_timeline(entries: &[WalEntry], task_id: &str) -> Vec<TimelineEvent> {
     let mut out = Vec::new();
     for e in entries {
         let item = match &e.record {
+            WalRecord::BugReproduced { task_id: tid, .. } if tid == task_id => {
+                Some(("BugReproduced", "trusted reproducer exited 1".to_string()))
+            }
             WalRecord::TaskCreated { task_id: tid, goal } if tid == task_id => {
                 Some(("TaskCreated", format!("goal={goal}")))
             }
@@ -602,6 +859,9 @@ fn build_timeline(entries: &[WalEntry], task_id: &str) -> Vec<TimelineEvent> {
                 up_to_seq,
                 ..
             } if tid == task_id => Some(("Checkpoint", format!("up_to_seq={up_to_seq}"))),
+            WalRecord::CompletionReview { task_id: tid, turn, error } if tid == task_id => {
+                Some(("CompletionReview", format!("turn={turn} {}", error.as_deref().unwrap_or("ok"))))
+            }
             WalRecord::TaskFinished {
                 task_id: tid,
                 status,
@@ -644,7 +904,18 @@ fn build_timeline(entries: &[WalEntry], task_id: &str) -> Vec<TimelineEvent> {
     out
 }
 
-async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: Option<u32>) {
+async fn drive_task(app: AppContext, task_id: String, cached: Option<u32>) {
+    let monitor = {
+        let st = app.state.lock().await;
+        observe::Monitor::new(&st.workspace, &st.data_dir, &task_id)
+    };
+    match monitor {
+        Ok(m) => observe::CURRENT.scope(Arc::new(m), drive_inner(app, task_id, cached)).await,
+        Err(e) => fail_task(&app, &task_id, format!("E:AUDIT {e}")).await,
+    }
+}
+
+async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: Option<u32>) {
     // 1. Handle any incomplete steps left in WAL before entering the LLM turn loop.
     let recovery_steps = {
         let mut st = app.state.lock().await;
@@ -667,10 +938,22 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
     };
 
     for inc in recovery_steps {
+        let recovered = observe::Dispatch {
+            declared: None, classified: None, effective: inc.risk, policy: "recovery", grace: 0,
+        };
         match inc.action {
             RecoveryAction::Retry => {
-                let cmd_timeout = { app.state.lock().await.cmd_timeout_secs };
-                let (rc, raw_out, outcome) = execute_local_shell(&inc.cmd, cmd_timeout).await;
+                let (ws, cmd_timeout) = {
+                    let st = app.state.lock().await;
+                    (st.workspace.clone(), st.cmd_timeout_secs)
+                };
+                // Patch/check descriptions are not shell commands. A crash may have
+                // occurred after the write but before the verifier returned.
+                let (rc, raw_out, outcome) = if inc.idem_key.ends_with(":code") || inc.idem_key.ends_with(":job") {
+                    (None, "E:INTERRUPTED Inspect the current source and run check again.".into(), StepOutcome::Error)
+                } else {
+                    execute_local_shell(&ws, &inc.cmd, cmd_timeout, recovered).await
+                };
                 let mut guard = app.state.lock().await;
                 let st = &mut *guard;
                 let (handle, digest) = ingest_output(&mut st.pool, &raw_out);
@@ -707,6 +990,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                         )
                     }
                     Target::Local => {
+                        recovered.ticket(&inc.cmd).skip("uncertain");
                         "E:UNCERTAIN (R2 step state unknown after crash)".to_string()
                     }
                 };
@@ -732,6 +1016,12 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     ));
                     fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
                 }
+                if inc.target == Target::Local && inc.idem_key.ends_with(":job") {
+                    drop(guard);
+                    fail_task(&app, &task_id,
+                        "E:UNCERTAIN Inspect the interrupted R2 job before starting another task.".into()).await;
+                    return;
+                }
             }
             RecoveryAction::SuspendForApproval => {
                 let mut st = app.state.lock().await;
@@ -746,8 +1036,29 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
 
     // 2. Main loop: reuse unexecuted cached turn if crashed between LlmResponse and StepBegin,
     //    otherwise invoke LLM.
+    let mut pending_job: Option<jobs::Job> = None;
+    let mut last_timeout: Option<String> = None;
     let mut consecutive_parse_errors = 0u32;
+    let mut queried = false;
     for _ in 0..64 {
+        if pending_job.as_ref().is_some_and(|job| queried || !job.running()) {
+            last_timeout = pending_job.take().unwrap().collect(&app, &task_id, false).await;
+        }
+        queried = pending_job.is_some();
+        if !queried {
+            if let Some(limit) = app.repeat_limit.filter(|limit| *limit >= 2) {
+                let count = observe::streak();
+                if count > limit {
+                    fail_task(&app, &task_id, format!("E:NO_PROGRESS {count} equivalent command outcomes")).await;
+                    return;
+                }
+                if count == limit {
+                    if let Some(ctx) = app.state.lock().await.contexts.get_mut(&task_id) {
+                        ctx.append_event("E:NO_PROGRESS Changed arguments returned identical results without file changes. Switch strategy or inspect a small sample before retrying.");
+                    }
+                }
+            }
+        }
         let (turn, response_text) = if let Some(cached_turn) = pending_cached_turn.take() {
             let st = app.state.lock().await;
             let Some(task) = st.tasks.get(&task_id) else {
@@ -775,7 +1086,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
             }
         };
 
-        let call = match parse_model_action(&response_text, app.allow_dsml) {
+        let calls = match parse_runtime_actions(&response_text, app.allow_dsml, app.native_tools) {
             Ok(c) => {
                 consecutive_parse_errors = 0;
                 c
@@ -785,30 +1096,101 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                 {
                     let mut guard = app.state.lock().await;
                     let st = &mut *guard;
-                    let max_tok = st.max_event_tokens;
                     if let Some(ctx) = st.contexts.get_mut(&task_id) {
-                        ctx.append_event(format!("E:PARSE_DSL:{e}"));
-                        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
+                        let raw_msg = match &e {
+                            fe_dsl::DslError::InvalidPrimitive(m) => m.as_str(),
+                            _ => "",
+                        };
+                        let err_line = if raw_msg.starts_with("E:OUTPUT_LIMIT") {
+                            raw_msg.to_string()
+                        } else {
+                            let mode = if app.native_tools { "TOOL" } else { "DSL" };
+                            format!("E:PARSE_{mode}:{e}")
+                        };
+                        ctx.append_event(err_line);
                     }
+                    fold_state_if_needed(st, &task_id);
                 }
                 if consecutive_parse_errors > 3 {
-                    fail_task(&app, &task_id, format!("turn {turn} invalid DSL: {e}")).await;
+                    fail_task(&app, &task_id, format!("turn {turn} invalid action: {e}")).await;
                     return;
                 }
                 continue;
             }
         };
 
+        let all_readonly_lookups = calls.iter().all(|c| {
+            matches!(
+                c,
+                PrimitiveCall::ReadCode { .. }
+                    | PrimitiveCall::FindCode { .. }
+                    | PrimitiveCall::Outline { .. }
+                    | PrimitiveCall::MemRead { .. }
+            )
+        });
+
+        let dispatch = if calls.len() == 1 {
+            if let PrimitiveCall::Exec { target: Target::Local, cmd, risk } = &calls[0] {
+                let st = app.state.lock().await;
+                let classified = st.classifier.classify(cmd);
+                let effective = (*risk).max(classified);
+                let (policy, grace) = match effective {
+                    RiskLevel::R3 => ("approval_required", 0),
+                    _ if app.sync_exec => ("sync_requested", 0),
+                    RiskLevel::R2 if !app.supervise_r2 => ("r2_foreground", 0),
+                    _ => (
+                        if effective == RiskLevel::R2 { "r2_supervised" } else { "async_eligible" },
+                        app.background_after_secs.unwrap_or_else(|| {
+                            jobs::foreground_grace(st.cmd_timeout_secs).as_secs()
+                        }),
+                    ),
+                };
+                Some(observe::Dispatch {
+                    declared: Some(*risk),
+                    classified: Some(classified),
+                    effective,
+                    policy,
+                    grace,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Only explicit read primitives may overlap. A stale mutation, new
+        // batch or done is not dispatched until the model sees the result.
+        if pending_job.is_some() && !all_readonly_lookups {
+            if let [PrimitiveCall::Exec { target: Target::Local, cmd, .. }] = calls.as_slice() {
+                dispatch.unwrap().ticket(cmd).skip("deferred");
+            }
+            last_timeout = pending_job.take().unwrap().collect(&app, &task_id, true).await;
+            continue;
+        }
+        if !matches!(calls.as_slice(), [PrimitiveCall::Exec { target: Target::Local, .. }]) {
+            observe::reset();
+        }
         if let Some(limit) = app.repeat_limit {
-            let repeated = if matches!(&call, PrimitiveCall::Done { .. }) {
+            let repeated = if matches!(calls.as_slice(), [PrimitiveCall::Done { .. }]) {
                 false
             } else {
                 let st = app.state.lock().await;
                 st.tasks.get(&task_id).is_some_and(|task| {
-                    reached_repeat_limit(&task.cached_responses, turn, &call, limit, app.allow_dsml)
+                    repeated_actions(
+                        &task.cached_responses,
+                        turn,
+                        &calls,
+                        limit,
+                        app.allow_dsml,
+                        app.native_tools,
+                    )
                 })
             };
             if repeated {
+                if let [PrimitiveCall::Exec { target: Target::Local, cmd, .. }] = calls.as_slice() {
+                    dispatch.unwrap().ticket(cmd).skip("repeated");
+                }
                 fail_task(
                     &app,
                     &task_id,
@@ -819,8 +1201,30 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
             }
         }
 
-        // Keep repeat counting independent of which paths currently exist.
-        let call = {
+        if calls.len() > 1 {
+            last_timeout = None;
+            execute_parallel_readonly_lookups(&app, &task_id, calls).await;
+            continue;
+        }
+
+        let call = calls.into_iter().next().unwrap();
+        if let (Some(previous), PrimitiveCall::Exec { target: Target::Local, cmd, .. }) =
+            (last_timeout.as_deref(), &call)
+        {
+            if jobs::same_command(previous, cmd) {
+                dispatch.unwrap().ticket(cmd).skip("retry_skipped");
+                let mut st = app.state.lock().await;
+                if let Some(ctx) = st.contexts.get_mut(&task_id) {
+                    ctx.append_event("E:RETRY_SKIPPED Previous attempt timed out. Inspect its partial output and saved files before retrying. No command ran.");
+                }
+                continue;
+            }
+        }
+        last_timeout = None;
+        // Legacy DSL-only rewrite; native tool calls execute directly as typed.
+        let call = if app.native_tools {
+            call
+        } else {
             let st = app.state.lock().await;
             versioned_source_inspection(&st.workspace, st.cmd_timeout_secs, &call).unwrap_or(call)
         };
@@ -843,11 +1247,10 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                 } else {
                     let mut guard = app.state.lock().await;
                     let st = &mut *guard;
-                    let max_tok = st.max_event_tokens;
                     if let Some(ctx) = st.contexts.get_mut(&task_id) {
                         ctx.append_event(format!("E:PLAYBOOK_NOT_FOUND:{name}"));
-                        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
                     }
+                    fold_state_if_needed(st, &task_id);
                 }
             }
             PrimitiveCall::Outline { path, depth } => {
@@ -856,9 +1259,8 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     &task_id,
                     RiskLevel::R0,
                     format!("outline {path}"),
-                    2048,
-                    None,
-                    |ws, vt, _pool| outline_dir(ws, &path, depth, vt).map(|text| (text, None)),
+                    4096,
+                    |ws, vt, _| outline_dir(ws, &path, depth, vt),
                 )
                 .await;
             }
@@ -875,22 +1277,44 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     RiskLevel::R0,
                     desc,
                     8192,
-                    Some(&path),
-                    |ws, vt, _pool| {
-                        read_code(ws, &path, sym.as_deref(), range, vt).map(|text| (text, None))
+                    |ws, vt, limit| {
+                        read_code_with_inline_limit(ws, &path, sym.as_deref(), range, vt, limit)
                     },
                 )
                 .await;
             }
-            PrimitiveCall::FindCode { pattern, kind } => {
+            PrimitiveCall::FindCode { pattern, kind, path } => {
+                let desc = PrimitiveCall::FindCode {
+                    pattern: pattern.clone(),
+                    kind: kind.clone(),
+                    path: path.clone(),
+                }
+                .to_dsl();
                 execute_code_sync(
                     &app,
                     &task_id,
                     RiskLevel::R0,
-                    format!("find {pattern} kind={kind}"),
-                    2048,
-                    None,
-                    |ws, _vt, _pool| find_in_workspace(ws, &pattern, &kind).map(|text| (text, None)),
+                    desc,
+                    4096,
+                    |ws, _, _| find_in_workspace_scoped(ws, &pattern, &kind, path.as_deref()),
+                )
+                .await;
+            }
+            PrimitiveCall::WriteCode {
+                path,
+                base,
+                content,
+                check,
+                check_cmd,
+            } => {
+                execute_write_for_task(
+                    &app,
+                    &task_id,
+                    path,
+                    base,
+                    content,
+                    check.as_deref(),
+                    check_cmd.as_deref(),
                 )
                 .await;
             }
@@ -934,6 +1358,14 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     .await;
             }
             PrimitiveCall::Done { summary } => {
+                match review_completion(&app, &task_id, turn).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(reason) => {
+                        fail_task(&app, &task_id, reason).await;
+                        return;
+                    }
+                }
                 let mut st = app.state.lock().await;
                 if let Some(wl) = st.work_layers.remove(&task_id) {
                     let _ = wl.cleanup();
@@ -987,14 +1419,16 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     outcome,
                 });
 
-                let max_tok = st.max_event_tokens;
                 if let Some(ctx) = st.contexts.get_mut(&task_id) {
                     ctx.append_event(format_step_event(step_seq, outcome, rc, None, &digest));
-                    fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
                 }
+                fold_state_if_needed(st, &task_id);
             }
             PrimitiveCall::Exec { target, cmd, risk } => {
+                let risk = dispatch.map_or(risk, |d| d.effective);
+                let async_ok = dispatch.is_some_and(|d| d.grace > 0);
                 if risk == RiskLevel::R3 {
+                    if let Some(d) = dispatch { d.ticket(&cmd).skip("approval_required"); }
                     let mut st = app.state.lock().await;
                     let step_seq = {
                         let Some(task) = st.tasks.get_mut(&task_id) else {
@@ -1016,7 +1450,7 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                     return;
                 }
 
-                let (step_seq, cmd_timeout) = {
+                let (step_seq, ws, cmd_timeout) = {
                     let mut st = app.state.lock().await;
                     let step_seq = {
                         let Some(task) = st.tasks.get_mut(&task_id) else {
@@ -1024,20 +1458,50 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                         };
                         task.allocate_step_seq()
                     };
-                    let _ = st.wal.append(WalRecord::StepBegin {
+                    let intent = st.wal.append(WalRecord::StepBegin {
                         task_id: task_id.clone(),
                         step_seq,
                         target: target.clone(),
                         cmd: cmd.clone(),
                         risk,
-                        idem_key: format!("{task_id}:{step_seq}"),
+                        idem_key: if async_ok { format!("{task_id}:{step_seq}:job") }
+                                  else { format!("{task_id}:{step_seq}") },
                     });
-                    (step_seq, st.cmd_timeout_secs)
+                    if let Err(e) = intent {
+                        drop(st);
+                        if let Some(d) = dispatch { d.ticket(&cmd).skip("wal_failed"); }
+                        fail_task(&app, &task_id, format!("E:WAL {e}")).await;
+                        return;
+                    }
+                    (step_seq, st.workspace.clone(), st.cmd_timeout_secs)
                 };
 
                 let (rc, raw_out, outcome, suspend_summary) = match target {
                     Target::Local => {
-                        let (rc, out, outcome) = execute_local_shell(&cmd, cmd_timeout).await;
+                        let (rc, out, outcome) = if async_ok {
+                            match jobs::Job::launch(ws.clone(), cmd.clone(), step_seq, cmd_timeout, dispatch.unwrap()).await {
+                                Ok(result) => result,
+                                Err(job) => {
+                                    dispatch.unwrap().ticket(&cmd).skip("background");
+                                    // A writer may leave intermediate files. Join it before any
+                                    // speculative model call, even on the final allowed turn.
+                                    if risk == RiskLevel::R2 {
+                                        last_timeout = job.collect(&app, &task_id, false).await;
+                                        continue;
+                                    }
+                                    pending_job = Some(job);
+                                    let mut st = app.state.lock().await;
+                                    let _ = st.wal.sync();
+                                    if let Some(ctx) = st.contexts.get_mut(&task_id) {
+                                        ctx.append_event(format!("O:JOB_RUNNING seq={step_seq}. Use read/find/outline while waiting or exec R0 wait. Other actions will only collect this job. Do not resubmit."));
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            execute_local_shell(&ws, &cmd, cmd_timeout, dispatch.unwrap()).await
+                        };
+                        if outcome == StepOutcome::Timeout { last_timeout = Some(cmd.clone()); }
                         (rc, out, outcome, None)
                     }
                     Target::Device(alias) => {
@@ -1082,7 +1546,6 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                         return;
                     }
                 }
-                let max_tok = st.max_event_tokens;
                 if let Some(ctx) = st.contexts.get_mut(&task_id) {
                     ctx.append_event(format_step_event(
                         step_seq,
@@ -1091,8 +1554,8 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
                         handle.as_deref(),
                         &digest,
                     ));
-                    fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
                 }
+                fold_state_if_needed(st, &task_id);
             }
         }
     }
@@ -1100,12 +1563,45 @@ async fn drive_task(app: AppContext, task_id: String, mut pending_cached_turn: O
     fail_task(&app, &task_id, "exceeded max 64 turns".to_string()).await;
 }
 
+fn parse_runtime_actions(
+    raw: &str,
+    allow_dsml: bool,
+    native: bool,
+) -> Result<Vec<PrimitiveCall>, fe_dsl::DslError> {
+    if native {
+        return fe_llm::native_actions(raw)
+            .unwrap_or_else(|| Err("expected at least one native tool call".into()))
+            .map_err(fe_dsl::DslError::InvalidPrimitive);
+    }
+    parse_model_action(raw, allow_dsml).map(|c| vec![c])
+}
+
+fn parse_runtime_action(raw: &str, allow_dsml: bool, native: bool) -> Result<PrimitiveCall, fe_dsl::DslError> {
+    parse_runtime_actions(raw, allow_dsml, native).and_then(|mut actions| {
+        if actions.len() == 1 {
+            Ok(actions.remove(0))
+        } else {
+            Err(fe_dsl::DslError::InvalidPrimitive(
+                "multiple actions in turn".into(),
+            ))
+        }
+    })
+}
+
+#[cfg(test)]
 fn reached_repeat_limit(
+    cached: &HashMap<u32, String>, turn: u32, action: &PrimitiveCall, limit: u32, allow_dsml: bool,
+) -> bool {
+    repeated_actions(cached, turn, std::slice::from_ref(action), limit, allow_dsml, false)
+}
+
+fn repeated_actions(
     cached_responses: &HashMap<u32, String>,
     turn: u32,
-    action: &PrimitiveCall,
+    actions: &[PrimitiveCall],
     limit: u32,
     allow_dsml: bool,
+    native: bool,
 ) -> bool {
     if turn < limit {
         return false;
@@ -1113,26 +1609,102 @@ fn reached_repeat_limit(
     (1..limit).all(|offset| {
         cached_responses
             .get(&(turn - offset))
-            .and_then(|reply| parse_model_action(reply, allow_dsml).ok())
-            .as_ref()
-            == Some(action)
+            .and_then(|reply| parse_runtime_actions(reply, allow_dsml, native).ok())
+            .is_some_and(|prev| {
+                prev.len() == actions.len()
+                    && prev
+                        .iter()
+                        .zip(actions)
+                        .all(|(a, b)| jobs::equivalent(a, b))
+            })
     })
 }
 
 async fn invoke_llm_turn(app: &AppContext, task_id: &str) -> Result<(u32, String), String> {
     let (turn, sections, prompt_hash) = {
-        let mut st = app.state.lock().await;
+        let mut guard = app.state.lock().await;
+        let st = &mut *guard;
         let Some(task) = st.tasks.get_mut(task_id) else {
             return Err("task missing".into());
         };
         task.turns += 1;
         let turn = task.turns;
+        let verification = task.verification;
+        let edit_turn = task.last_edit_turn;
+        let check_turn = task.last_check_turn;
         let Some(ctx) = st.contexts.get(task_id) else {
             return Err("context missing".into());
         };
         let mut sections = ctx.render_sections();
-        canonicalize_model_history(&mut sections.events, app.allow_dsml);
-        render_inline_batch_source(&mut sections.events);
+        if let Some(gate) = &app.sample {
+            sections.checkpoint.push_str(&format!("\nN:Save {} before expensive work. At done it is snapshotted and must pass sample then full validation.", gate.path.display()));
+        }
+        if app.native_tools {
+            sections.prefix = fe_llm::native_system_prefix().to_owned();
+        } else {
+            canonicalize_model_history(&mut sections.events, app.allow_dsml);
+            render_inline_batch_source(&mut sections.events);
+            apply_legacy_dsl_hints(&task.goal, turn, edit_turn, check_turn, task.last_check_error.is_some(), &mut sections.checkpoint);
+        }
+        if ctx.checkpoint().folded_turns > 0 {
+            if let Some(reason) = task.last_check_error.as_ref()
+                .filter(|_| check_turn <= ctx.checkpoint().folded_turns)
+            {
+                // Keep diagnostics as a quoted observation. They never enter the action parser.
+                sections.events.insert(0, format!(
+                    "O:Earlier check failed on turn {check_turn}. Diagnostic data: {reason:?}"
+                ));
+                sections.checkpoint.push_str(
+                    "\nN:Resume from the failed check. If a dependency is missing, run focused assertions for the requested change. Report any unverified checks."
+                );
+            }
+            match verification {
+                Verification::Passed => sections.checkpoint.push_str(&format!(
+                    "\nN:Resume prior work. You saved the last edit on turn {edit_turn}. Latest check passed on turn {check_turn}. Do not restart. If requirements are covered, send done with your summary. Otherwise check only outstanding items."
+                )),
+                Verification::Required | Verification::Checking(_) => {
+                    sections.checkpoint.push_str("\nN:Edits saved. Check after final edit before done.");
+                }
+                Verification::NoEdits => {}
+            }
+            // When a successful check itself triggers a fold, retain evidence
+            // for the next decision. Only use confirmed actions, never stdout.
+            if verification == Verification::Passed && sections.events.is_empty()
+                && check_turn == turn - 1 && edit_turn > 0
+            {
+                let separate_check = (check_turn != edit_turn).then_some(check_turn);
+                for n in std::iter::once(edit_turn).chain(separate_check) {
+                    let Some(raw) = task.cached_responses.get(&n) else { continue };
+                    if raw.len() > 16384 {
+                        continue;
+                    }
+                    let Ok(action) = parse_runtime_action(raw, app.allow_dsml, app.native_tools) else { continue };
+                    let outcome = match action {
+                        PrimitiveCall::PatchCode { .. } | PrimitiveCall::WriteCode { .. }
+                            if n == edit_turn && n == check_turn =>
+                        {
+                            "Patch applied and check passed."
+                        }
+                        PrimitiveCall::PatchCode { .. } | PrimitiveCall::WriteCode { .. }
+                            if n == edit_turn =>
+                        {
+                            "Patch applied."
+                        }
+                        PrimitiveCall::CheckCode { .. } if n == check_turn => "Check passed.",
+                        _ => continue,
+                    };
+                    let history = if app.native_tools { raw.clone() } else { action.to_dsl() };
+                    sections.events.push(format!("A:{n}:{history}"));
+                    sections.events.push(format!("O:{outcome}"));
+                }
+            }
+        }
+        // Use the actual gate state, never infer it from a tool result.
+        if app.native_tools && verification.pending() && edit_turn == turn - 1 && edit_turn > 0 {
+            sections.events.push(
+                "N:Edit saved. Finish related edits, then call check(kind=test, cmd=...) before done. exec does not verify edits. Put multiline Python assertions in check.".into()
+            );
+        }
         let prompt_hash = sections.prompt_hash();
         (turn, sections, prompt_hash)
     };
@@ -1152,12 +1724,18 @@ async fn invoke_llm_turn(app: &AppContext, task_id: &str) -> Result<(u32, String
         input_tokens: reply.input_tokens,
         cached_tokens: reply.cached_tokens,
     });
-    let _ = st.wal.append(WalRecord::LlmResponse {
+    let resp_entry = st.wal.append(WalRecord::LlmResponse {
         task_id: task_id.to_string(),
         turn,
         response_text: reply.text.clone(),
         output_tokens: reply.output_tokens,
     });
+    if let Ok(entry) = resp_entry {
+        st.turn_wal_seqs
+            .entry(task_id.to_string())
+            .or_default()
+            .insert(turn, entry.seq);
+    }
 
     if let Some(task) = st.tasks.get_mut(task_id) {
         task.completed_turns.insert(turn);
@@ -1168,6 +1746,110 @@ async fn invoke_llm_turn(app: &AppContext, task_id: &str) -> Result<(u32, String
     }
 
     Ok((turn, reply.text))
+}
+
+/// A project-owned verifier is invoked directly, without a shell or daemon credentials.
+async fn verifier_exit(
+    program: &Path,
+    workspace: &Path,
+    timeout: Duration,
+) -> Result<Option<i32>, String> {
+    let mut child = Command::new(program);
+    child.current_dir(workspace)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C.UTF-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let audit = observe::CURRENT.try_with(|_| observe::begin("verifier", &program.to_string_lossy())).ok();
+    let mut process = child.spawn().map_err(|e| format!("E:ACCEPTANCE_PROGRAM {e}"))?;
+    if let Some(ticket) = &audit { ticket.spawned(); }
+    let result = tokio::time::timeout(timeout, process.wait()).await;
+    if let Some(ticket) = audit {
+        let rc = result.as_ref().ok().and_then(|r| r.as_ref().ok()).and_then(|s| s.code());
+        ticket.finish(rc, "", result.is_err());
+    }
+    let status = result.map_err(|_| "E:ACCEPTANCE_TIMEOUT".to_string())?
+        .map_err(|e| format!("E:ACCEPTANCE_PROGRAM {e}"))?;
+    Ok(status.code())
+}
+
+async fn validate_candidate(
+    sample: Option<&observe::Sample>,
+    task_id: &str,
+    program: &Path,
+    workspace: &Path,
+    duration: Duration,
+) -> Result<Option<&'static str>, String> {
+    let candidate = if let Some(gate) = sample {
+        let Ok(bytes) = gate.read(workspace) else {
+            return Ok(Some("E:CANDIDATE_REQUIRED Save a regular nonempty file up to 8 MiB."));
+        };
+        gate.save(task_id, &bytes).map_err(|e| format!("E:CANDIDATE_SAVE {e}"))?;
+        if verifier_exit(&gate.program, workspace, duration).await? != Some(0) {
+            return Ok(Some("E:SAMPLE_FAILED Candidate saved. Fix the small sample before full verification."));
+        }
+        if gate.read(workspace).ok().as_ref() != Some(&bytes) {
+            return Ok(Some("E:CANDIDATE_CHANGED Resubmit the saved candidate."));
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    let passed = verifier_exit(program, workspace, duration).await? == Some(0);
+    if sample.and_then(|gate| gate.read(workspace).ok()) != candidate {
+        return Ok(Some("E:CANDIDATE_CHANGED Resubmit the saved candidate."));
+    }
+    Ok((!passed).then_some("E:ACCEPTANCE_FAILED Project verification failed. Recheck each requirement and boundary case before retrying."))
+}
+
+async fn review_completion(app: &AppContext, task_id: &str, turn: u32) -> Result<bool, String> {
+    let (pending, workspace, timeout) = {
+        let st = app.state.lock().await;
+        let task = st.tasks.get(task_id).ok_or("task missing")?;
+        (task.verification.pending(), st.workspace.clone(), st.cmd_timeout_secs)
+    };
+    let error = if pending {
+        Some("E:CHECK_REQUIRED Run a passing check on the latest edits before done. Test boundary cases with assertions.")
+    } else if let Some(program) = &app.acceptance_program {
+        let duration = Duration::from_secs(timeout);
+        let fixed = if let Some(proof) = &app.reproduction {
+            proof.unchanged()?;
+            match verifier_exit(&proof.program, &workspace, duration).await? {
+                Some(0) => true,
+                Some(1) => false,
+                _ => return Err("E:REPRODUCER_ERROR".into()),
+            }
+        } else {
+            true
+        };
+        if !fixed {
+            Some("E:STILL_REPRODUCES The original defect still reproduces.")
+        } else {
+            validate_candidate(app.sample.as_ref(), task_id, program, &workspace, duration).await?
+        }
+    } else {
+        return Ok(true);
+    };
+
+    let mut guard = app.state.lock().await;
+    let st = &mut *guard;
+    st.wal.append(WalRecord::CompletionReview {
+        task_id: task_id.to_string(),
+        turn,
+        error: error.map(str::to_owned),
+    }).map_err(|e| e.to_string())?;
+    if let Some(error) = error {
+        if let Some(ctx) = st.contexts.get_mut(task_id) {
+            ctx.append_event(error);
+        }
+        fold_state_if_needed(st, task_id);
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 async fn fail_task(app: &AppContext, task_id: &str, reason: String) {
@@ -1184,50 +1866,22 @@ async fn fail_task(app: &AppContext, task_id: &str, reason: String) {
     let _ = st.wal.sync();
 }
 
-async fn execute_local_shell(cmd: &str, timeout_secs: u64) -> (Option<i32>, String, StepOutcome) {
+async fn execute_local_shell(ws: &Path, cmd: &str, timeout_secs: u64, dispatch: observe::Dispatch) -> (Option<i32>, String, StepOutcome) {
+    let audit = dispatch.ticket(cmd);
     if let Err(err) = PathGuard::default().check_command(cmd) {
+        audit.skip("denied");
         return (Some(1), err.to_string(), StepOutcome::Error);
     }
 
-    let mut command = Command::new("sh");
-    command
-        .arg("-c")
-        .arg(cmd)
-        .env("PAGER", "cat")
-        .env("DEBIAN_FRONTEND", "noninteractive")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => return (None, format!("spawn failed: {e}"), StepOutcome::Error),
+    let output = fe_exec::process::run_observed_in(Some(ws), cmd, Duration::from_secs(timeout_secs), || audit.spawned()).await;
+    audit.finish(output.rc, &output.output, output.timed_out);
+    let outcome = match output.rc {
+        _ if output.timed_out => StepOutcome::Timeout,
+        Some(0) => StepOutcome::Ok,
+        Some(137) => StepOutcome::Oom,
+        _ => StepOutcome::Error,
     };
-
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            let rc = output.status.code();
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            let err = String::from_utf8_lossy(&output.stderr);
-            if !err.is_empty() {
-                if !combined.is_empty() && !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str(&err);
-            }
-            let outcome = if rc == Some(0) {
-                StepOutcome::Ok
-            } else if rc == Some(137) {
-                StepOutcome::Oom
-            } else {
-                StepOutcome::Error
-            };
-            (rc, combined, outcome)
-        }
-        Ok(Err(e)) => (None, format!("wait failed: {e}"), StepOutcome::Error),
-        Err(_) => (None, "E:TIMEOUT".to_string(), StepOutcome::Timeout),
-    }
+    (output.rc, output.output, outcome)
 }
 
 fn ingest_output(pool: &mut HandlePool, raw: &str) -> (Option<String>, String) {
@@ -1256,6 +1910,23 @@ fn format_step_event(
     format!("O:{step_seq}:{out_s}({rc_s}){h} {digest}")
 }
 
+pub(crate) fn fold_state_if_needed(st: &mut RuntimeState, task_id: &str) {
+    let max_tokens = st.max_event_tokens;
+    let Some(ctx) = st.contexts.get_mut(task_id) else {
+        return;
+    };
+    let turn_seqs = st.turn_wal_seqs.get(task_id);
+    fold_if_needed_with_seqs(
+        &mut st.wal,
+        ctx,
+        st.file_versions.get_mut(task_id),
+        turn_seqs,
+        task_id,
+        max_tokens,
+    );
+}
+
+#[cfg(test)]
 fn fold_if_needed(
     wal: &mut WalLog,
     ctx: &mut ContextManager,
@@ -1263,17 +1934,161 @@ fn fold_if_needed(
     task_id: &str,
     max_tokens: usize,
 ) {
+    fold_if_needed_with_seqs(wal, ctx, versions, None, task_id, max_tokens);
+}
+
+fn fold_if_needed_with_seqs(
+    wal: &mut WalLog,
+    ctx: &mut ContextManager,
+    versions: Option<&mut FileVersionTable>,
+    turn_seqs: Option<&HashMap<u32, u64>>,
+    task_id: &str,
+    max_tokens: usize,
+) {
     if let Some(ckpt) = ctx.maybe_fold(max_tokens) {
         if let Some(vt) = versions {
             vt.clear_sent_ranges();
+            vt.retain_ranges_from_events(ctx.events());
         }
-        let up_to_seq = wal.last_seq();
+        let up_to_seq = ctx
+            .first_retained_turn()
+            .and_then(|first_kept| turn_seqs.and_then(|m| m.get(&first_kept).copied()))
+            .map(|seq| seq.saturating_sub(1))
+            .unwrap_or_else(|| wal.last_seq());
         let _ = wal.append(WalRecord::Checkpoint {
             task_id: task_id.to_string(),
             up_to_seq,
             snapshot: ckpt.serialize_json(),
         });
     }
+}
+
+fn apply_legacy_dsl_hints(
+    goal: &str,
+    turn: u32,
+    edit_turn: u32,
+    check_turn: u32,
+    has_check_error: bool,
+    checkpoint: &mut String,
+) {
+    if turn == 1 {
+        if let Some((name, path)) = named_source_target(goal) {
+            checkpoint.push_str(&format!(
+                "\nN:Start with read {path} sym={name} to get the function body and version. Include other named files in the same read-only batch."
+            ));
+        }
+    }
+    if edit_turn == 0 && has_check_error {
+        checkpoint.push_str(
+            "\nN:Before the first patch, mentally run EACH failing input through parsing, validation and fallback returns. Which inputs never reach your new check? Which later branch can undo it? Cover all affected paths in one contiguous edit per file. Include unchanged lines between fixes."
+        );
+    }
+    if turn > 1
+        && edit_turn == 0
+        && check_turn == 0
+        && goal.split_whitespace().any(|w| w.eq_ignore_ascii_case("reproduce"))
+        && goal.contains(" -m unittest")
+    {
+        checkpoint.push_str(
+            "\nN:Reproduce before editing. Send the requested unittest command as a single reply starting with check test cmd=. No B:, step number, pipes or trailing R. A blocked batch did not run the test."
+        );
+    }
+}
+
+async fn execute_parallel_readonly_lookups(
+    app: &AppContext,
+    task_id: &str,
+    calls: Vec<PrimitiveCall>,
+) {
+    let mut guard = app.state.lock().await;
+    let st = &mut *guard;
+    for call in calls {
+        match call {
+            PrimitiveCall::Outline { path, depth } => {
+                run_code_sync_step_inner(
+                    st,
+                    task_id,
+                    RiskLevel::R0,
+                    format!("outline {path}"),
+                    4096,
+                    false,
+                    |ws, vt, _| outline_dir(ws, &path, depth, vt),
+                );
+            }
+            PrimitiveCall::ReadCode { path, sym, range } => {
+                let desc = PrimitiveCall::ReadCode {
+                    path: path.clone(),
+                    sym: sym.clone(),
+                    range,
+                }
+                .to_dsl();
+                run_code_sync_step_inner(
+                    st,
+                    task_id,
+                    RiskLevel::R0,
+                    desc,
+                    8192,
+                    false,
+                    |ws, vt, limit| {
+                        read_code_with_inline_limit(ws, &path, sym.as_deref(), range, vt, limit)
+                    },
+                );
+            }
+            PrimitiveCall::FindCode { pattern, kind, path } => {
+                let desc = PrimitiveCall::FindCode {
+                    pattern: pattern.clone(),
+                    kind: kind.clone(),
+                    path: path.clone(),
+                }
+                .to_dsl();
+                run_code_sync_step_inner(
+                    st,
+                    task_id,
+                    RiskLevel::R0,
+                    desc,
+                    4096,
+                    false,
+                    |ws, _, _| find_in_workspace_scoped(ws, &pattern, &kind, path.as_deref()),
+                );
+            }
+            PrimitiveCall::MemRead { handle, query } => {
+                let Some(task) = st.tasks.get_mut(task_id) else {
+                    return;
+                };
+                let step_seq = task.allocate_step_seq();
+                let cmd_desc = PrimitiveCall::MemRead {
+                    handle: handle.clone(),
+                    query: query.clone(),
+                }
+                .to_dsl();
+                let _ = st.wal.append(WalRecord::StepBegin {
+                    task_id: task_id.to_string(),
+                    step_seq,
+                    target: Target::Local,
+                    cmd: cmd_desc,
+                    risk: RiskLevel::R0,
+                    idem_key: format!("{task_id}:{step_seq}"),
+                });
+                let (rc, digest, outcome) = match st.pool.mem_read(&handle, &query) {
+                    Ok(text) => (Some(0), text, StepOutcome::Ok),
+                    Err(e) => (Some(1), format!("E:MEM_READ:{e}"), StepOutcome::Error),
+                };
+                let _ = st.wal.append(WalRecord::StepEnd {
+                    task_id: task_id.to_string(),
+                    step_seq,
+                    rc,
+                    handle: Some(handle),
+                    digest: digest.clone(),
+                    outcome,
+                });
+                if let Some(ctx) = st.contexts.get_mut(task_id) {
+                    ctx.append_event(format_step_event(step_seq, outcome, rc, None, &digest));
+                }
+            }
+            _ => {}
+        }
+    }
+    fold_state_if_needed(st, task_id);
 }
 
 async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProgram) {
@@ -1298,15 +2113,34 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
     let runner = WorkspaceStepRunner {
         app: app.clone(),
         task_id: task_id.to_string(),
-        fallback: LocalShellRunner,
+        reads: Mutex::new(BatchReads::default()),
     };
     let exec = BatchExecutor::new(&runner, &classifier);
-    let exec_out = match exec.execute(&prog).await {
-        Ok(o) => o,
-        Err(e) => {
-            let mut guard = app.state.lock().await;
-            let st = &mut *guard;
-            let digest = format!("E:BATCH:{e}");
+    let execution = exec.execute(&prog).await;
+    let reads = runner.reads.into_inner();
+    let mut guard = app.state.lock().await;
+    let st = &mut *guard;
+    let result = execution
+        .map_err(|e| format!("E:BATCH:{e}"))
+        .and_then(|out| {
+            let (br, line) = finalize_batch_return(&out, &mut st.pool)
+                .map_err(|e| format!("E:IO:{e}"))?;
+            if let Some(vt) = st.file_versions.get_mut(task_id) {
+                for entry in &br.keep {
+                    if let KeepValue::Inline(text) = &entry.value {
+                        reads.confirm_inline(vt, text);
+                    }
+                }
+            }
+            Ok((out, line))
+        });
+    if let (Some(vt), Some(ctx)) = (st.file_versions.get(task_id), st.contexts.get_mut(task_id)) {
+        ctx.set_current_files(vt.summary_entries());
+    }
+
+    let (exec_out, return_line) = match result {
+        Ok(result) => result,
+        Err(digest) => {
             let _ = st.wal.append(WalRecord::StepEnd {
                 task_id: task_id.to_string(),
                 step_seq,
@@ -1315,7 +2149,6 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
                 digest: digest.clone(),
                 outcome: StepOutcome::Error,
             });
-            let max_tok = st.max_event_tokens;
             if let Some(ctx) = st.contexts.get_mut(task_id) {
                 ctx.append_event(format_step_event(
                     step_seq,
@@ -1324,53 +2157,11 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
                     None,
                     &digest,
                 ));
-                fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
             }
+            fold_state_if_needed(st, task_id);
             return;
         }
     };
-
-    let mut guard = app.state.lock().await;
-    let st = &mut *guard;
-    let (br, return_line) = match finalize_batch_return(&exec_out, &mut st.pool) {
-        Ok(v) => v,
-        Err(e) => {
-            let digest = format!("E:IO:{e}");
-            let _ = st.wal.append(WalRecord::StepEnd {
-                task_id: task_id.to_string(),
-                step_seq,
-                rc: Some(1),
-                handle: None,
-                digest: digest.clone(),
-                outcome: StepOutcome::Error,
-            });
-            return;
-        }
-    };
-
-    let mut cleared_paged_read = false;
-    for entry in &br.keep {
-        if matches!(entry.value, KeepValue::Handle { .. }) {
-            if let Some(step) = prog.steps.iter().find(|s| s.num == entry.step) {
-                if let Ok(PrimitiveCall::ReadCode { path, .. }) = parse_primitive(&step.command) {
-                    if let Some(vt) = st.file_versions.get_mut(task_id) {
-                        vt.clear_sent_ranges_for(&path);
-                        cleared_paged_read = true;
-                    }
-                }
-            }
-        }
-    }
-    if cleared_paged_read {
-        let summary = st
-            .file_versions
-            .get(task_id)
-            .map(FileVersionTable::summary_entries)
-            .unwrap_or_default();
-        if let Some(ctx) = st.contexts.get_mut(task_id) {
-            ctx.set_current_files(summary);
-        }
-    }
 
     let blocked_risk = exec_out.blocked_step.as_ref().map(|b| b.risk);
     let outcome = match (blocked_risk, &exec_out.reason) {
@@ -1391,9 +2182,9 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
     let digest = if exec_out
         .blocked_step
         .as_ref()
-        .is_some_and(|step| python_check::is_python_step(&step.cmd))
+        .is_some_and(|step| python_check::is_blocked_python(&step.cmd))
     {
-        format!("{return_line}\nRun Python verification as a standalone check test cmd=python3 ..., outside the batch.")
+        format!("{return_line}\nBlocked. Python did NOT run. For a requested test, reply with only check test cmd=python3 ... outside the batch. No B:, step number, pipes or R.")
     } else {
         return_line
     };
@@ -1406,7 +2197,6 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
         outcome,
     });
 
-    let max_tok = st.max_event_tokens;
     if let Some(ctx) = st.contexts.get_mut(task_id) {
         ctx.append_event(format_step_event(
             step_seq,
@@ -1415,8 +2205,8 @@ async fn execute_batch_for_task(app: &AppContext, task_id: &str, prog: BatchProg
             None,
             &digest,
         ));
-        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
+    fold_state_if_needed(st, task_id);
 }
 
 async fn execute_code_sync<F>(
@@ -1425,13 +2215,12 @@ async fn execute_code_sync<F>(
     risk: RiskLevel,
     cmd_desc: String,
     inline_limit: usize,
-    read_path: Option<&str>,
     op: F,
 ) where
-    F: FnOnce(&std::path::Path, &mut FileVersionTable, &mut HandlePool) -> Result<(String, Option<String>), fe_code::CodeError>,
+    F: FnOnce(&Path, &mut FileVersionTable, usize) -> Result<String, fe_code::CodeError>,
 {
     let mut guard = app.state.lock().await;
-    run_code_sync_step(&mut guard, task_id, risk, cmd_desc, inline_limit, read_path, op);
+    run_code_sync_step(&mut guard, task_id, risk, cmd_desc, inline_limit, op);
 }
 
 fn run_code_sync_step<F>(
@@ -1440,10 +2229,23 @@ fn run_code_sync_step<F>(
     risk: RiskLevel,
     cmd_desc: String,
     inline_limit: usize,
-    read_path: Option<&str>,
     op: F,
 ) where
-    F: FnOnce(&std::path::Path, &mut FileVersionTable, &mut HandlePool) -> Result<(String, Option<String>), fe_code::CodeError>,
+    F: FnOnce(&Path, &mut FileVersionTable, usize) -> Result<String, fe_code::CodeError>,
+{
+    run_code_sync_step_inner(st, task_id, risk, cmd_desc, inline_limit, true, op);
+}
+
+fn run_code_sync_step_inner<F>(
+    st: &mut RuntimeState,
+    task_id: &str,
+    risk: RiskLevel,
+    cmd_desc: String,
+    inline_limit: usize,
+    fold_after: bool,
+    op: F,
+) where
+    F: FnOnce(&Path, &mut FileVersionTable, usize) -> Result<String, fe_code::CodeError>,
 {
     let Some(task) = st.tasks.get_mut(task_id) else {
         return;
@@ -1463,33 +2265,13 @@ fn run_code_sync_step<F>(
         .file_versions
         .entry(task_id.to_string())
         .or_insert_with(FileVersionTable::new);
-    let prev_ranges = read_path.map(|p| vt.sent_ranges(p));
-
-    let res = op(&ws, vt, &mut st.pool);
-
-    let (rc, digest, outcome, patched_rel) = match res {
-        Ok((text, patched)) => {
+    let (rc, digest, outcome, handle) = match op(&ws, vt, inline_limit) {
+        Ok(text) => {
             let (handle_opt, compact) = if text.len() > inline_limit {
                 ingest_output(&mut st.pool, &text)
             } else {
                 (None, text)
             };
-            if handle_opt.is_some() {
-                if let (Some(rel), Some(prev)) = (read_path, prev_ranges) {
-                    vt.restore_sent_ranges(rel, prev);
-                }
-            }
-            if let Some(rel) = patched.as_deref() {
-                if let Some(rec) = vt.get(rel) {
-                    let _ = st.wal.append(WalRecord::FileVersion {
-                        task_id: task_id.to_string(),
-                        path: rec.path.clone(),
-                        hash: rec.hash.clone(),
-                        version: rec.version,
-                        sent_ranges: rec.sent_ranges.clone(),
-                    });
-                }
-            }
             (Some(0), compact, StepOutcome::Ok, handle_opt)
         }
         Err(err) => (Some(1), err.to_string(), StepOutcome::Error, None),
@@ -1500,23 +2282,33 @@ fn run_code_sync_step<F>(
         task_id: task_id.to_string(),
         step_seq,
         rc,
-        handle: patched_rel.clone(),
+        handle: handle.clone(),
         digest: digest.clone(),
         outcome,
     });
 
-    let max_tok = st.max_event_tokens;
     if let Some(ctx) = st.contexts.get_mut(task_id) {
         ctx.set_current_files(files_summary);
         ctx.append_event(format_step_event(
             step_seq,
             outcome,
             rc,
-            patched_rel.as_deref(),
+            handle.as_deref(),
             &digest,
         ));
-        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
+    if fold_after {
+        fold_state_if_needed(st, task_id);
+    }
+}
+
+// Tie evidence to an actual check step, never to text in a shell command or tool output.
+fn begin_code_check(task: &mut TaskState, wal: &mut WalLog, step_seq: u32) {
+    task.begin_check(step_seq);
+    let _ = wal.append(WalRecord::CodeCheck {
+        task_id: task.task_id.clone(),
+        step_seq,
+    });
 }
 
 async fn execute_check_for_task(
@@ -1547,8 +2339,10 @@ async fn execute_check_for_task(
                     target: Target::Local,
                     cmd: format!("check {kind}"),
                     risk: RiskLevel::R0,
-                    idem_key: format!("{task_id}:{step_seq}"),
+                    idem_key: format!("{task_id}:{step_seq}:code"),
                 });
+                begin_code_check(task, &mut st.wal, step_seq);
+                task.finish_check(step_seq, StepOutcome::Error, &msg);
                 let _ = st.wal.append(WalRecord::StepEnd {
                     task_id: task_id.to_string(),
                     step_seq,
@@ -1557,7 +2351,6 @@ async fn execute_check_for_task(
                     digest: msg.clone(),
                     outcome: StepOutcome::Error,
                 });
-                let max_tok = st.max_event_tokens;
                 if let Some(ctx) = st.contexts.get_mut(task_id) {
                     ctx.append_event(format_step_event(
                         step_seq,
@@ -1566,8 +2359,8 @@ async fn execute_check_for_task(
                         None,
                         &msg,
                     ));
-                    fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
                 }
+                fold_state_if_needed(st, task_id);
                 return;
             }
         };
@@ -1578,8 +2371,9 @@ async fn execute_check_for_task(
             target: Target::Local,
             cmd: format!("check {kind}: {cmd_str}"),
             risk: RiskLevel::R0,
-            idem_key: format!("{task_id}:{step_seq}"),
+            idem_key: format!("{task_id}:{step_seq}:code"),
         });
+        begin_code_check(task, &mut st.wal, step_seq);
         (step_seq, ws, cmd_str, st.cmd_timeout_secs)
     };
 
@@ -1612,6 +2406,9 @@ async fn execute_check_for_task(
         }
     };
 
+    if let Some(task) = st.tasks.get_mut(task_id) {
+        task.finish_check(step_seq, outcome, &digest);
+    }
     let _ = st.wal.append(WalRecord::StepEnd {
         task_id: task_id.to_string(),
         step_seq,
@@ -1620,7 +2417,6 @@ async fn execute_check_for_task(
         digest: digest.clone(),
         outcome,
     });
-    let max_tok = st.max_event_tokens;
     if let Some(ctx) = st.contexts.get_mut(task_id) {
         ctx.append_event(format_step_event(
             step_seq,
@@ -1629,14 +2425,14 @@ async fn execute_check_for_task(
             handle.as_deref(),
             &digest,
         ));
-        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
+    fold_state_if_needed(st, task_id);
 }
 
 struct WorkspaceStepRunner {
     app: AppContext,
     task_id: String,
-    fallback: LocalShellRunner,
+    reads: Mutex<BatchReads>,
 }
 
 impl StepRunner for WorkspaceStepRunner {
@@ -1674,17 +2470,13 @@ impl StepRunner for WorkspaceStepRunner {
                     let res = match call {
                         PrimitiveCall::Outline { path, depth } => outline_dir(&ws, &path, depth, vt),
                         PrimitiveCall::ReadCode { path, sym, range } => {
-                            read_code(&ws, &path, sym.as_deref(), range, vt)
+                            self.reads.lock().await.read(&ws, &path, sym.as_deref(), range, vt)
                         }
-                        PrimitiveCall::FindCode { pattern, kind } => {
-                            find_in_workspace(&ws, &pattern, &kind)
+                        PrimitiveCall::FindCode { pattern, kind, path } => {
+                            find_in_workspace_scoped(&ws, &pattern, &kind, path.as_deref())
                         }
                         _ => unreachable!(),
                     };
-                    let files_summary = vt.summary_entries();
-                    if let Some(ctx) = st.contexts.get_mut(&self.task_id) {
-                        ctx.set_current_files(files_summary);
-                    }
                     return match res {
                         Ok(output) => StepRunOutput {
                             rc: Some(0),
@@ -1701,6 +2493,7 @@ impl StepRunner for WorkspaceStepRunner {
             }
 
             if let Err(err) = PathGuard::default().check_command(cmd) {
+                observe::begin("batch", cmd).skip("denied");
                 return StepRunOutput {
                     rc: Some(1),
                     output: err.to_string(),
@@ -1708,7 +2501,11 @@ impl StepRunner for WorkspaceStepRunner {
                 };
             }
 
-            self.fallback.run(target, cmd, timeout).await
+            let ws = self.app.state.lock().await.workspace.clone();
+            let audit = observe::begin("batch", cmd);
+            let result = fe_exec::process::run_observed_in(Some(&ws), cmd, timeout, || audit.spawned()).await;
+            audit.finish(result.rc, &result.output, result.timed_out);
+            result
         })
     }
 }
@@ -1736,7 +2533,7 @@ async fn execute_patch_for_task(
             target: Target::Local,
             cmd: format!("patch {path} base=v{base}"),
             risk: RiskLevel::R1,
-            idem_key: format!("{task_id}:{step_seq}"),
+            idem_key: format!("{task_id}:{step_seq}:code"),
         });
 
         let ws = st.workspace.clone();
@@ -1750,6 +2547,7 @@ async fn execute_patch_for_task(
         let files_summary = vt.summary_entries();
 
         if patch_res.is_ok() {
+            task.record_edit();
             if let Some(rec) = vt.get(&path) {
                 let _ = st.wal.append(WalRecord::FileVersion {
                     task_id: task_id.to_string(),
@@ -1765,6 +2563,9 @@ async fn execute_patch_for_task(
         }
 
         let resolved_check_cmd = if patch_res.is_ok() {
+            if check_kind.is_some() {
+                begin_code_check(task, &mut st.wal, step_seq);
+            }
             match check_kind {
                 Some(k) => match check_cmd {
                     Some(c) if !c.trim().is_empty() => Some(Ok(c.to_string())),
@@ -1827,6 +2628,9 @@ async fn execute_patch_for_task(
 
     let mut guard = app.state.lock().await;
     let st = &mut *guard;
+    if let Some(task) = st.tasks.get_mut(task_id) {
+        task.finish_check(step_seq, outcome, &digest);
+    }
     let _ = st.wal.append(WalRecord::StepEnd {
         task_id: task_id.to_string(),
         step_seq,
@@ -1835,7 +2639,6 @@ async fn execute_patch_for_task(
         digest: digest.clone(),
         outcome,
     });
-    let max_tok = st.max_event_tokens;
     if let Some(ctx) = st.contexts.get_mut(task_id) {
         ctx.append_event(format_step_event(
             step_seq,
@@ -1844,8 +2647,149 @@ async fn execute_patch_for_task(
             handle.as_deref(),
             &digest,
         ));
-        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
+    fold_state_if_needed(st, task_id);
+}
+
+async fn execute_write_for_task(
+    app: &AppContext,
+    task_id: &str,
+    path: String,
+    base: Option<u32>,
+    content: String,
+    check_kind: Option<&str>,
+    check_cmd: Option<&str>,
+) {
+    let (step_seq, ws, timeout_secs, write_res, resolved_check_cmd) = {
+        let mut guard = app.state.lock().await;
+        let st = &mut *guard;
+        let Some(task) = st.tasks.get_mut(task_id) else {
+            return;
+        };
+        let step_seq = task.allocate_step_seq();
+        let base_desc = base.map_or_else(String::new, |b| format!(" base=v{b}"));
+        let _ = st.wal.append(WalRecord::StepBegin {
+            task_id: task_id.to_string(),
+            step_seq,
+            target: Target::Local,
+            cmd: format!("write {path}{base_desc}"),
+            risk: RiskLevel::R1,
+            idem_key: format!("{task_id}:{step_seq}:code"),
+        });
+
+        let ws = st.workspace.clone();
+        let timeout_secs = st.cmd_timeout_secs;
+        let vt = st
+            .file_versions
+            .entry(task_id.to_string())
+            .or_insert_with(FileVersionTable::new);
+
+        let write_res = apply_write(&ws, &path, base, &content, vt);
+        let files_summary = vt.summary_entries();
+
+        if write_res.is_ok() {
+            task.record_edit();
+            if let Some(rec) = vt.get(&path) {
+                let _ = st.wal.append(WalRecord::FileVersion {
+                    task_id: task_id.to_string(),
+                    path: rec.path.clone(),
+                    hash: rec.hash.clone(),
+                    version: rec.version,
+                    sent_ranges: rec.sent_ranges.clone(),
+                });
+            }
+        }
+        if let Some(ctx) = st.contexts.get_mut(task_id) {
+            ctx.set_current_files(files_summary);
+        }
+
+        let resolved_check_cmd = if write_res.is_ok() {
+            if check_kind.is_some() {
+                begin_code_check(task, &mut st.wal, step_seq);
+            }
+            match check_kind {
+                Some(k) => match check_cmd {
+                    Some(c) if !c.trim().is_empty() => Some(Ok(c.to_string())),
+                    _ => Some(detect_check_command(&ws, k)),
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        (step_seq, ws, timeout_secs, write_res, resolved_check_cmd)
+    };
+
+    let (rc, digest, handle, outcome) = match write_res {
+        Err(err) => (Some(1), err.to_string(), None, StepOutcome::Error),
+        Ok(write_msg) => match resolved_check_cmd {
+            None => (Some(0), write_msg, None, StepOutcome::Ok),
+            Some(Err(e)) => (
+                Some(1),
+                format!("{write_msg} | {e}"),
+                None,
+                StepOutcome::Error,
+            ),
+            Some(Ok(cmd_str)) => {
+                let (passed, combined, timed_out) =
+                    run_shell_in_dir(&ws, &cmd_str, timeout_secs).await;
+                let mut guard = app.state.lock().await;
+                let st = &mut *guard;
+                if timed_out {
+                    (
+                        None,
+                        format!("{write_msg} | E:TIMEOUT"),
+                        None,
+                        StepOutcome::Timeout,
+                    )
+                } else {
+                    match parse_check_output(&combined, passed, &mut st.pool) {
+                        Ok(parsed) => {
+                            let mut digest = format!("{write_msg} | {}", parsed.compact_text);
+                            let (rc, outcome) = if parsed.passed {
+                                (0, StepOutcome::Ok)
+                            } else {
+                                digest.push_str("\nFile saved before verification. Fix or re-check before done.");
+                                (1, StepOutcome::Error)
+                            };
+                            (Some(rc), digest, parsed.handle, outcome)
+                        }
+                        Err(e) => (
+                            Some(1),
+                            format!("{write_msg} | {e}"),
+                            None,
+                            StepOutcome::Error,
+                        ),
+                    }
+                }
+            }
+        },
+    };
+
+    let mut guard = app.state.lock().await;
+    let st = &mut *guard;
+    if let Some(task) = st.tasks.get_mut(task_id) {
+        task.finish_check(step_seq, outcome, &digest);
+    }
+    let _ = st.wal.append(WalRecord::StepEnd {
+        task_id: task_id.to_string(),
+        step_seq,
+        rc,
+        handle: handle.clone(),
+        digest: digest.clone(),
+        outcome,
+    });
+    if let Some(ctx) = st.contexts.get_mut(task_id) {
+        ctx.append_event(format_step_event(
+            step_seq,
+            outcome,
+            rc,
+            handle.as_deref(),
+            &digest,
+        ));
+    }
+    fold_state_if_needed(st, task_id);
 }
 
 async fn run_shell_in_dir(
@@ -1853,39 +2797,19 @@ async fn run_shell_in_dir(
     cmd: &str,
     timeout_secs: u64,
 ) -> (bool, String, bool) {
-    let mut command = Command::new("sh");
-    command
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(dir)
-        .env("PAGER", "cat")
-        .env("CARGO_TERM_COLOR", "never")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    match command.spawn() {
-        Ok(child) => match tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            child.wait_with_output(),
-        )
-        .await
-        {
-            Ok(Ok(out)) => {
-                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                let err = String::from_utf8_lossy(&out.stderr);
-                if !err.is_empty() {
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                    text.push_str(&err);
-                }
-                (out.status.success(), text, false)
-            }
-            Ok(Err(e)) => (false, format!("wait failed: {e}"), false),
-            Err(_) => (false, "E:TIMEOUT".to_string(), true),
-        },
-        Err(e) => (false, format!("spawn failed: {e}"), false),
+    let audit = observe::begin("check", cmd);
+    let out = fe_exec::process::run_observed_in(
+        Some(dir),
+        cmd,
+        Duration::from_secs(timeout_secs),
+        || audit.spawned(),
+    )
+    .await;
+    audit.finish(out.rc, &out.output, out.timed_out);
+    if out.timed_out {
+        (false, "E:TIMEOUT".to_string(), true)
+    } else {
+        (out.rc == Some(0), out.output, false)
     }
 }
 
@@ -2095,11 +3019,46 @@ async fn execute_browse_for_task(
         digest: digest.clone(),
         outcome,
     });
-    let max_tok = st.max_event_tokens;
     if let Some(ctx) = st.contexts.get_mut(task_id) {
         ctx.append_event(format_step_event(step_seq, outcome, rc, None, &digest));
-        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
+    fold_state_if_needed(st, task_id);
+}
+
+// DeepSeek sometimes introduces one complete DSL action with a short paragraph.
+// Never search inside observations, quoted text, examples, or multiple actions.
+fn after_explanation(reply: &str) -> Option<&str> {
+    let (intro, rest) = reply.split_once('\n')?;
+    let intro = intro.strip_suffix('\r').unwrap_or(intro);
+    let action = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n'))?;
+    if intro.len() > 768
+        || !intro.starts_with(char::is_uppercase)
+        || !intro.ends_with(['.', ':', '。', '：'])
+        || intro.contains(['<', '>', '\r'])
+        || (intro.split_whitespace().next()?.contains(':') && !intro.starts_with("Reproduced: "))
+        || reply.contains("```")
+        || reply.to_ascii_lowercase().contains("tool_result")
+        || action.starts_with(char::is_whitespace)
+    {
+        return None;
+    }
+    let verb = action.split_whitespace().next()?;
+    match verb {
+        "read" | "find" | "outline" | "mem_read" | "done" if !action.contains(['\n', '\r']) => {}
+        "check" if python_check::complete_test(action) => {}
+        "check" | "exec" if matches!(python_check::parse(action), Some(Ok(_))) => {}
+        "patch" if action.ends_with(">>>END") => {
+            // Do not promote arbitrary shell fragments in patch check headers.
+            if let Some((_, cmd)) = action.lines().next()?.split_once("cmd=") {
+                if !python_check::complete_test(&format!("check test cmd={cmd}")) {
+                    return None;
+                }
+            }
+        }
+        _ if action.starts_with("B:") && action.ends_with("\nR") => {}
+        _ => return None,
+    }
+    Some(action)
 }
 
 fn parse_model_action(raw: &str, allow_dsml: bool) -> Result<PrimitiveCall, fe_dsl::DslError> {
@@ -2108,6 +3067,8 @@ fn parse_model_action(raw: &str, allow_dsml: bool) -> Result<PrimitiveCall, fe_d
         Err(fe_dsl::DslError::InvalidPrimitive(
             "tool-result blocks are observations. Return one bare DSL action using evidence already shown".into(),
         ))
+    } else if let Some(action) = allow_dsml.then(|| after_explanation(&reply)).flatten() {
+        parse_model_action(action, false)
     } else if allow_dsml && deepseek_dsml::is_envelope(&reply) {
         deepseek_dsml::parse(&reply)
     } else if let Some(check) = python_check::parse(&reply) {
@@ -2135,7 +3096,11 @@ fn parse_model_action(raw: &str, allow_dsml: bool) -> Result<PrimitiveCall, fe_d
 
 fn source_path_lookup(call: &PrimitiveCall) -> Option<&str> {
     let path = match call {
-        PrimitiveCall::FindCode { pattern, kind } if kind == "def" => pattern,
+        PrimitiveCall::FindCode {
+            pattern,
+            kind,
+            path: None,
+        } if kind == "def" => pattern,
         PrimitiveCall::Exec {
             target: Target::Local,
             cmd,
@@ -2153,6 +3118,26 @@ fn source_path_lookup(call: &PrimitiveCall) -> Option<&str> {
         _ => return None,
     };
     is_literal_source_path(path).then_some(path)
+}
+
+// Suggest a symbol read only for an explicit source target in the user's
+// opening request. Never search tool output for paths or issue a read here.
+fn named_source_target(goal: &str) -> Option<(&str, &str)> {
+    let mut words = goal.split_whitespace();
+    let verb = words.next()?;
+    if !["fix", "repair", "update", "change", "refactor"].iter().any(|v| verb.eq_ignore_ascii_case(v)) {
+        return None;
+    }
+    let name = words.next()?.trim_matches('`').trim_end_matches("()");
+    if name.is_empty() || name.len() > 128 || name.as_bytes()[0].is_ascii_digit()
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || words.next()? != "in"
+    {
+        return None;
+    }
+    let path = words.next()?.trim_end_matches(['.', ',', ':']).trim_matches('`');
+    (path.len() <= 256 && is_literal_source_path(path) && !path.split('/').any(|s| s == ".."))
+        .then_some((name, path))
 }
 
 fn is_literal_source_path(path: &str) -> bool {
@@ -2249,7 +3234,8 @@ fn canonicalize_model_history(events: &mut [String], allow_dsml: bool) {
             continue;
         };
         let dsml = allow_dsml && raw.contains("｜｜DSML｜｜");
-        if !dsml && !raw.contains('\n') && !is_tool_result_reply(raw) && !raw.ends_with("@keep") {
+        if !dsml && !raw.contains('\n') && !is_tool_result_reply(raw)
+            && !raw.ends_with("@keep") && !raw.ends_with("</br>") {
             continue;
         }
         let reply = normalize_llm_reply(raw);
@@ -2258,7 +3244,9 @@ fn canonicalize_model_history(events: &mut [String], allow_dsml: bool) {
             *event = format!("A:{turn}:[Rejected tool-result markup]");
             continue;
         }
-        let canonical = if dsml {
+        let canonical = if allow_dsml && after_explanation(&reply).is_some() {
+            parse_model_action(&reply, true).ok()
+        } else if dsml {
             deepseek_dsml::parse(&reply).ok()
         } else {
             parse_standalone_read_with_keep(&reply)
@@ -2347,13 +3335,62 @@ fn normalize_llm_reply(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use fe_code::read_code;
     use super::{
         canonicalize_model_history, default_system_prefix, fold_if_needed, normalize_llm_reply,
-        parse_model_action, parse_primitive, reached_repeat_limit, read_code,
+        parse_model_action, parse_primitive, reached_repeat_limit, read_code_with_inline_limit,
         render_inline_batch_source, run_code_sync_step, source_path_lookup, ContextManager,
         DeviceRegistry, FileVersionTable, HandlePool, HashMap, PlaybookStore, PrimitiveCall,
         RiskLevel, RuntimeState, SafetyClassifier, SshPool, TaskState, WalLog, WinRmClient,
     };
+
+    #[test]
+    fn symbol_hints_only_accept_literal_source_targets() {
+        assert_eq!(super::named_source_target("Fix `total()` in `src/calc.py`. Verify."),
+                   Some(("total", "src/calc.py")));
+        for goal in ["Fix 123 in x.py", "Fix total in ../x.py", "Fix total in /x.py",
+                     "Fix total in x.py;echo", "Fix total in -x.py", "Fix x=y in file.rs",
+                     "Read output: Fix total in file.rs", "Fix total in app.log"] {
+            assert_eq!(super::named_source_target(goal), None, "{goal}");
+        }
+    }
+
+    #[test]
+    fn deepseek_one_action_after_explanation_only() {
+        for action in [
+            "B:max=1,t=20s\n1 read x.py @keep\nR",
+            "read x.py range=1-20",
+            "check test cmd=python3 -m unittest -v test_regression",
+            "check test cmd=python3 -c \"import sys\nassert sys.version_info\"",
+            "patch x.py base=v1\n<<<SEARCH\na\n===REPLACE\nb\n>>>END",
+            "done verified",
+        ] {
+            let raw = format!("I have the source.\n\n{action}");
+            assert_eq!(parse_model_action(&raw, true), parse_model_action(action, false));
+            assert!(parse_model_action(&raw, true).is_ok());
+            assert!(parse_model_action(&raw, false).is_err());
+        }
+        for bad in [
+            "O:output.\n\nread x.py",
+            "<tool_result>Data.</tool_result>\n\nread x.py",
+            "I see a result.\n\n<tool_result>\nread x.py\n</tool_result>",
+            "I have it.\n\nread x.py\n\ndone ok",
+            "First task.\nSecond task.\n\nread x.py",
+            "I have it.\n\nexec R0 id",
+            "I have it.\n\ncheck test cmd=echo other",
+            "I have it.\n\nB:max=1,t=20s\n1 read x.py @keep\nR\nread y.py",
+        ] {
+            assert!(parse_model_action(bad, true).is_err(), "{bad}");
+        }
+        let prior = HashMap::from([
+            (1, "I will inspect it.\n\nread x.py".to_owned()),
+            (2, "read x.py".to_owned()),
+        ]);
+        assert!(reached_repeat_limit(&prior, 3, &parse_primitive("read x.py").unwrap(), 3, true));
+        let multiline = "Reproduced: one failure.\n\nexec R0 python3 -c \"import sys\nassert sys.version_info\"";
+        assert!(matches!(parse_model_action(multiline, true), Ok(PrimitiveCall::CheckCode { .. })));
+        assert!(parse_model_action(&multiline.replace("R0", "R2"), true).is_err());
+    }
 
     #[test]
     fn invalid_batched_patch_reports_standalone_action() {
@@ -2572,6 +3609,7 @@ mod tests {
             uia_sessions: HashMap::new(),
             workspace: dir.clone(),
             file_versions: HashMap::new(),
+            turn_wal_seqs: HashMap::new(),
             next_task_num: 2,
             max_event_tokens: 6000,
             cmd_timeout_secs: 60,
@@ -2584,8 +3622,7 @@ mod tests {
             RiskLevel::R0,
             "read big.rs".into(),
             8192,
-            Some("big.rs"),
-            |ws, vt, _pool| read_code(ws, "big.rs", None, None, vt).map(|t| (t, None)),
+            |ws, vt, limit| read_code_with_inline_limit(ws, "big.rs", None, None, vt, limit),
         );
         let vt = st.file_versions.get("t-1").unwrap();
         assert!(vt.sent_ranges("big.rs").is_empty());
@@ -2597,8 +3634,7 @@ mod tests {
             RiskLevel::R0,
             "read big.rs range=1-10".into(),
             8192,
-            Some("big.rs"),
-            |ws, vt, _pool| read_code(ws, "big.rs", None, Some((1, 10)), vt).map(|t| (t, None)),
+            |ws, vt, limit| read_code_with_inline_limit(ws, "big.rs", None, Some((1, 10)), vt, limit),
         );
         let evs = st.contexts.get("t-1").unwrap().events();
         assert!(evs.last().unwrap().contains("F:big.rs#v1 L1-10"));
@@ -2610,8 +3646,7 @@ mod tests {
             RiskLevel::R0,
             "read small.rs".into(),
             8192,
-            Some("small.rs"),
-            |ws, vt, _pool| read_code(ws, "small.rs", None, None, vt).map(|t| (t, None)),
+            |ws, vt, limit| read_code_with_inline_limit(ws, "small.rs", None, None, vt, limit),
         );
         run_code_sync_step(
             &mut st,
@@ -2619,11 +3654,131 @@ mod tests {
             RiskLevel::R0,
             "read small.rs".into(),
             8192,
-            Some("small.rs"),
-            |ws, vt, _pool| read_code(ws, "small.rs", None, None, vt).map(|t| (t, None)),
+            |ws, vt, limit| read_code_with_inline_limit(ws, "small.rs", None, None, vt, limit),
         );
         let evs = st.contexts.get("t-1").unwrap().events();
         assert!(evs.last().unwrap().contains("=same F:small.rs#v1 L1-3"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sliding_fold_and_wal_recovery_restore_file_versions_and_retained_ranges() {
+        use fe_wal::WalRecord;
+        let dir = std::env::temp_dir().join(format!("fe-recover-inv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(dir.join("a.py"), "def a():\n    return 1\n").unwrap();
+        std::fs::write(dir.join("b.py"), "def b():\n    return 2\n").unwrap();
+
+        let mut st = RuntimeState {
+            data_dir: data_dir.clone(),
+            wal: WalLog::open(&data_dir.join("wal.bin")).unwrap(),
+            pool: HandlePool::open(&data_dir).unwrap(),
+            tasks: HashMap::from([("t-1".into(), TaskState::new("t-1", "fix b.py"))]),
+            contexts: HashMap::from([(
+                "t-1".into(),
+                ContextManager::new(fe_llm::native_system_prefix(), "fix b.py"),
+            )]),
+            classifier: SafetyClassifier::new(),
+            playbooks: PlaybookStore::open(&data_dir.join("playbooks")).unwrap(),
+            devices: DeviceRegistry::load(data_dir.join("devices.json"), None).unwrap(),
+            ssh_pool: SshPool::new(data_dir.join("ssh_mux")).unwrap(),
+            winrm: WinRmClient::default(),
+            work_layers: HashMap::new(),
+            uia_sessions: HashMap::new(),
+            workspace: dir.clone(),
+            file_versions: HashMap::new(),
+            turn_wal_seqs: HashMap::new(),
+            next_task_num: 2,
+            max_event_tokens: 200,
+            cmd_timeout_secs: 60,
+        };
+        let _ = st.wal.append(WalRecord::TaskCreated {
+            task_id: "t-1".into(),
+            goal: "fix b.py".into(),
+        });
+
+        // Turn 1: read a.py (padded so turn 2 triggers sliding-window fold).
+        let fc1 = format!(
+            "FC:{{\"id\":\"c1\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"a.py\\\"}}\"}}}}"
+        );
+        let e1 = st
+            .wal
+            .append(WalRecord::LlmResponse {
+                task_id: "t-1".into(),
+                turn: 1,
+                response_text: fc1.clone(),
+                output_tokens: 20,
+            })
+            .unwrap();
+        st.turn_wal_seqs.entry("t-1".into()).or_default().insert(1, e1.seq);
+        st.contexts.get_mut("t-1").unwrap().append_event(format!("A:1:{fc1}"));
+        run_code_sync_step(
+            &mut st,
+            "t-1",
+            RiskLevel::R0,
+            "read a.py".into(),
+            8192,
+            |ws, vt, limit| {
+                let out = read_code_with_inline_limit(ws, "a.py", None, None, vt, limit)?;
+                Ok(format!("{out}\n{}", "# pad\n".repeat(120)))
+            },
+        );
+
+        // Turn 2: write new script c.vim (records FileVersion v1 in WAL) + read b.py (stays in sliding window).
+        let fc2 = "FC:{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b.py\\\"}\"}}".to_string();
+        let e2 = st
+            .wal
+            .append(WalRecord::LlmResponse {
+                task_id: "t-1".into(),
+                turn: 2,
+                response_text: fc2.clone(),
+                output_tokens: 20,
+            })
+            .unwrap();
+        st.turn_wal_seqs.entry("t-1".into()).or_default().insert(2, e2.seq);
+        st.contexts.get_mut("t-1").unwrap().append_event(format!("A:2:{fc2}"));
+        {
+            let vt = st.file_versions.entry("t-1".into()).or_default();
+            fe_code::apply_write(&dir, "c.vim", None, ":wq\n", vt).unwrap();
+            fe_code::apply_write(&dir, "c.vim", Some(1), ":%s/1/2/g\n:wq\n", vt).unwrap();
+            let rec = vt.get("c.vim").unwrap().clone();
+            let _ = st.wal.append(WalRecord::FileVersion {
+                task_id: "t-1".into(),
+                path: rec.path,
+                hash: rec.hash,
+                version: rec.version,
+                sent_ranges: rec.sent_ranges,
+            });
+        }
+        run_code_sync_step(
+            &mut st,
+            "t-1",
+            RiskLevel::R0,
+            "read b.py".into(),
+            8192,
+            |ws, vt, limit| read_code_with_inline_limit(ws, "b.py", None, None, vt, limit),
+        );
+
+        let live_sections = st.contexts.get("t-1").unwrap().render_sections();
+        assert!(!live_sections.events.is_empty());
+
+        let (entries, _) = st.wal.replay().unwrap();
+        let (_, rec_contexts, rec_versions, _, _, _, _) =
+            super::recover_all_tasks(&entries, &dir, true);
+        let rebuilt_sections = rec_contexts.get("t-1").unwrap().render_sections();
+        assert_eq!(live_sections.prompt_hash(), rebuilt_sections.prompt_hash());
+
+        let rec_vt = rec_versions.get("t-1").unwrap();
+        assert_eq!(rec_vt.get("c.vim").unwrap().version, 2);
+        assert_eq!(rec_vt.sent_ranges("b.py"), vec![(1, 2)]);
+        assert!(rec_vt.sent_ranges("a.py").is_empty());
+
+        // Also check parse_runtime_actions for parallel native lookups vs single write.
+        let par = "FC:{\"id\":\"k1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.py\\\"}\"},\"extra\":[{\"id\":\"k2\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":\"{\\\"pattern\\\":\\\"b\\\",\\\"path\\\":\\\".\\\"}\"}}]}";
+        assert_eq!(super::parse_runtime_actions(par, true, false).unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2678,9 +3833,8 @@ async fn execute_gui_for_task(
         digest: digest.clone(),
         outcome,
     });
-    let max_tok = st.max_event_tokens;
     if let Some(ctx) = st.contexts.get_mut(task_id) {
         ctx.append_event(format_step_event(step_seq, outcome, rc, None, &digest));
-        fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(task_id), task_id, max_tok);
     }
+    fold_state_if_needed(st, task_id);
 }

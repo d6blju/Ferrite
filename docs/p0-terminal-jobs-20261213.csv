@@ -1,0 +1,10 @@
+arm,repeat,deadline,completed,artifact_present,termination,passed_tests,tests,passed,turns,prompt_tokens,cached_tokens,output_tokens,total_tokens,estimated_usd,elapsed_s,first_saved_s,changes
+B,1,False,False,False,repeated,0,5,False,5,10095,8320,684,10779,0.000701610,24.458,,0
+C,1,True,False,False,deadline,0,5,False,23,133818,126976,3377,137195,0.003433428,120,,0
+D,1,False,False,False,repeated,0,5,False,17,52622,48512,2133,54755,0.002041836,55.725,,0
+C,2,True,False,False,deadline,0,5,False,17,62509,58496,2044,64553,0.002003838,120,,0
+D,2,False,False,False,repeated,0,5,False,13,29232,26624,1268,30500,0.001231872,44.037,,0
+B,2,True,False,False,deadline,0,5,False,8,17258,15616,1601,18859,0.001253748,120,,0
+D,3,False,False,False,repeated,0,5,False,33,172705,165120,4012,176717,0.004040310,103.38,,0
+B,3,True,False,False,deadline,0,5,False,7,19560,17024,1067,20627,0.001071672,120,,0
+C,3,True,False,False,deadline,0,5,False,38,259612,251776,8451,268063,0.007001328,120,,0

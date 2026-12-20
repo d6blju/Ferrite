@@ -11,6 +11,11 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use thiserror::Error;
 
+mod native;
+pub use native::{native_action, native_actions, native_system_prefix};
+
+pub const DEFAULT_MAX_TOKENS: u32 = 4096;
+
 #[derive(Debug, Error)]
 pub enum LlmError {
     #[error("HTTP error: {0}")]
@@ -56,7 +61,7 @@ impl AnthropicClient {
             api_key: api_key.into(),
             model: model.into(),
             base_url: "https://api.anthropic.com".to_string(),
-            max_tokens: 1024,
+            max_tokens: DEFAULT_MAX_TOKENS,
         }
     }
 
@@ -151,6 +156,8 @@ pub struct OpenAiClient {
     model: String,
     base_url: String,
     max_tokens: u32,
+    native_tools: bool,
+    thinking_disabled: bool,
 }
 
 impl OpenAiClient {
@@ -164,11 +171,48 @@ impl OpenAiClient {
             api_key: api_key.into(),
             model: model.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            max_tokens: 1024,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            native_tools: false,
+            thinking_disabled: false,
         }
     }
 
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    pub fn with_native_tools(mut self, enabled: bool) -> Self {
+        self.native_tools = enabled;
+        self
+    }
+
+    /// Set only for providers that accept the DeepSeek thinking extension.
+    pub fn with_thinking_disabled(mut self, disabled: bool) -> Self {
+        self.thinking_disabled = disabled;
+        self
+    }
+
     pub fn build_request_json(&self, sections: &ContextSections) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "temperature": 0,
+        });
+        if self.thinking_disabled {
+            body["thinking"] = json!({"type": "disabled"});
+        }
+        if self.native_tools {
+            body["messages"] = Value::Array(native::messages(sections));
+            body["tools"] = native::tools();
+            body["tool_choice"] = json!("required");
+        } else {
+            body["messages"] = Value::Array(Self::dsl_messages(sections));
+        }
+        body
+    }
+
+    fn dsl_messages(sections: &ContextSections) -> Vec<Value> {
         // Keep the previous request's message boundaries intact until a fold.
         let mut messages = vec![
             json!({"role": "system", "content": sections.prefix}),
@@ -193,12 +237,22 @@ impl OpenAiClient {
             }));
         }
 
-        json!({
-            "model": self.model,
-            "max_tokens": self.max_tokens,
-            "temperature": 0,
-            "messages": messages
-        })
+        messages
+    }
+
+    fn parse_reply(&self, v: &Value) -> Result<LlmReply, LlmError> {
+        let (input_tokens, cached_tokens, output_tokens) = parse_openai_usage(v);
+        let text = if self.native_tools {
+            native::response_event(&v["choices"][0], output_tokens >= self.max_tokens as u64)
+        } else {
+            v["choices"][0]["message"]["content"]
+                .as_str()
+                .ok_or_else(|| {
+                    LlmError::MalformedResponse("missing choices[0].message.content".into())
+                })?
+                .to_string()
+        };
+        Ok(LlmReply { text, input_tokens, cached_tokens, output_tokens })
     }
 }
 
@@ -226,21 +280,7 @@ impl LlmClient for OpenAiClient {
 
             let v: Value = serde_json::from_str(&text_body)
                 .map_err(|e| LlmError::MalformedResponse(e.to_string()))?;
-            let reply_text = v["choices"][0]["message"]["content"]
-                .as_str()
-                .ok_or_else(|| {
-                    LlmError::MalformedResponse("missing choices[0].message.content".into())
-                })?
-                .to_string();
-
-            let (input_tokens, cached_tokens, output_tokens) = parse_openai_usage(&v);
-
-            Ok(LlmReply {
-                text: reply_text,
-                input_tokens,
-                cached_tokens,
-                output_tokens,
-            })
+            self.parse_reply(&v)
         })
     }
 }
@@ -439,5 +479,106 @@ mod tests {
             }
         });
         assert_eq!(parse_openai_usage(&openai_v), (1000, 700, 50));
+    }
+
+    #[test]
+    fn native_trajectory_invariants_cover_4096_tokens_parallel_reads_sliding_fold_and_write() {
+        let client = OpenAiClient::new("k", "deepseek-chat", "https://api.deepseek.com/v1")
+            .with_native_tools(true)
+            .with_thinking_disabled(true);
+        let mut ctx = ContextManager::new(native_system_prefix(), "Create filter.vim and fix Zero._eval_power");
+
+        // Invariant 1: Native request sets max_tokens=4096, tool_choice="required", and exposes write + find.path.
+        let req0 = client.build_request_json(&ctx.render_sections());
+        assert_eq!(req0["max_tokens"], json!(4096));
+        assert_eq!(req0["tool_choice"], json!("required"));
+        let tools = req0["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["function"]["name"] == "write"));
+        let find_tool = tools.iter().find(|t| t["function"]["name"] == "find").unwrap();
+        assert!(find_tool["function"]["parameters"]["properties"]["path"].is_object());
+
+        // Invariant 2: 4 parallel read-only tool_calls execute in 1 turn and replay 4 tool responses.
+        let choice_t1 = json!({
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "outline", "arguments": r#"{"path":"sympy/core"}"#}},
+                    {"id": "c2", "type": "function", "function": {"name": "find", "arguments": r#"{"pattern":"Zero._eval_power","kind":"def","path":"sympy/core"}"#}},
+                    {"id": "c3", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"sympy/core/numbers.py","sym":"Zero._eval_power"}"#}},
+                    {"id": "c4", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"sympy/core/tests/test_power.py","range":"1-40"}"#}}
+                ]
+            }
+        });
+        let ev_t1 = native::response_event(&choice_t1, false);
+        let acts_t1 = native_actions(&ev_t1).unwrap().unwrap();
+        assert_eq!(acts_t1.len(), 4);
+        ctx.append_event(format!("A:1:{ev_t1}"));
+        ctx.append_event(format!("O:1:ok(rc=0) O:sympy/core {}", "x".repeat(320)));
+        ctx.append_event(format!("O:2:ok(rc=0) sympy/core/numbers.py:100 {}", "y".repeat(320)));
+        ctx.append_event(format!("O:3:ok(rc=0) F:sympy/core/numbers.py#v1 L100-115\n{}", "100:def _eval_power(self, expt):\n".repeat(12)));
+        ctx.append_event(format!("O:4:ok(rc=0) F:sympy/core/tests/test_power.py#v1 L1-40\n{}", "1:def test_zero_power(): pass\n".repeat(12)));
+        ctx.set_current_files(vec![
+            "sympy/core/numbers.py#v1@L100-115".into(),
+            "sympy/core/tests/test_power.py#v1@L1-40".into(),
+        ]);
+
+        // Invariant 3: Multiline exec and output truncation emit actionable feedback, while write creates multiline scripts cleanly.
+        let choice_t2_bad_exec = json!({
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "c5", "type": "function", "function": {"name": "exec", "arguments": r#"{"risk":"R1","cmd":"cat <<EOF > filter.vim\ng/bad/d\nwq\nEOF"}"#}}
+                ]
+            }
+        });
+        let ev_t2 = native::response_event(&choice_t2_bad_exec, false);
+        let err_t2 = native_actions(&ev_t2).unwrap().unwrap_err();
+        assert!(err_t2.contains("use write"), "unexpected error: {err_t2}");
+        ctx.append_event(format!("A:2:{ev_t2}"));
+        ctx.append_event(format!("E:PARSE:{err_t2}"));
+
+        let choice_t3_trunc = json!({
+            "finish_reason": "length",
+            "message": {"role": "assistant", "tool_calls": [{"id": "c6", "type": "function", "function": {"name": "write", "arguments": "{\"path\":\"filter.vim\""}}]}
+        });
+        let ev_t3 = native::response_event(&choice_t3_trunc, true);
+        let err_t3 = native_actions(&ev_t3).unwrap().unwrap_err();
+        assert!(err_t3.starts_with("E:OUTPUT_LIMIT"), "unexpected error: {err_t3}");
+        ctx.append_event(format!("A:3:{ev_t3}"));
+        ctx.append_event(format!("E:PARSE:{err_t3}"));
+
+        let choice_t4_write = json!({
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "c7", "type": "function", "function": {"name": "write", "arguments": r#"{"path":"filter.vim","content":":g/^DROP/d\n:wq\n"}"#}}
+                ]
+            }
+        });
+        let ev_t4 = native::response_event(&choice_t4_write, false);
+        let acts_t4 = native_actions(&ev_t4).unwrap().unwrap();
+        assert_eq!(acts_t4.len(), 1);
+        ctx.append_event(format!("A:4:{ev_t4}"));
+        ctx.append_event("O:5:ok(rc=0) W:filter.vim#v1 (15B)".to_string());
+
+        // Invariant 4: Sliding-window fold keeps recent complete turns & valid tool_call/tool message pairs.
+        let ckpt = ctx.maybe_fold(150).expect("should fold older turns");
+        assert!(ckpt.folded_turns >= 1);
+        assert!(ckpt.to_text().contains("C:folded_turns="));
+        assert!(ckpt.to_text().contains("t1:outline(sympy/core)+3"));
+        assert!(!ctx.events().is_empty(), "sliding window must retain recent turn(s)");
+        assert_eq!(ctx.first_retained_turn(), Some(4));
+
+        let req_after_fold = client.build_request_json(&ctx.render_sections());
+        let msgs = req_after_fold["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["tool_calls"][0]["id"], "c7");
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_call_id"], "c7");
     }
 }
