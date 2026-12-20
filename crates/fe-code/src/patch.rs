@@ -23,7 +23,7 @@ pub fn apply_patch(
     versions: &mut FileVersionTable,
 ) -> Result<String, CodeError> {
     let (full, norm) = resolve_workspace_path(root, rel_path)?;
-    reject_symlinks(root, &norm, rel_path)?;
+    reject_protected_or_symlinks(root, &norm, rel_path)?;
     let original = fs::read_to_string(&full)?;
 
     if let Err(stale) = versions.check_base(&norm, base_version, &original) {
@@ -83,7 +83,7 @@ pub fn apply_write(
             "expected a file path inside workspace",
         )));
     }
-    reject_symlinks(root, &norm, rel_path)?;
+    reject_protected_or_symlinks(root, &norm, rel_path)?;
 
     if full.exists() {
         if full.is_dir() {
@@ -136,9 +136,18 @@ pub fn apply_write(
     }
 }
 
-fn reject_symlinks(root: &Path, norm: &str, rel_path: &str) -> Result<(), CodeError> {
+fn reject_protected_or_symlinks(root: &Path, norm: &str, rel_path: &str) -> Result<(), CodeError> {
     let mut cur = root.to_path_buf();
     for comp in Path::new(norm).components() {
+        let seg = comp.as_os_str().to_string_lossy();
+        let trimmed = seg.trim_end_matches(['.', ' ']);
+        if trimmed.eq_ignore_ascii_case(".git")
+            || trimmed.to_ascii_lowercase().starts_with("git~")
+        {
+            return Err(CodeError::PathTraversal(format!(
+                "protected .git metadata path: {rel_path}"
+            )));
+        }
         cur.push(comp);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
@@ -324,5 +333,32 @@ mod tests {
         let updated = apply_write(root, "scripts/apply.vim", Some(1), ":%s/a/c/g\n:wq\n", &mut vt).unwrap();
         assert_eq!(updated, "ok F:scripts/apply.vim#v2 +1-1");
         assert_eq!(fs::read_to_string(root.join("scripts/apply.vim")).unwrap(), ":%s/a/c/g\n:wq\n");
+
+        // Reject writes and patches targeting .git metadata (e.g. fsmonitor / hooks escalation).
+        fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        fs::write(root.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        for protected in [".git/config", ".GIT/config", ".git/hooks/pre-commit", "sub/.git/config"] {
+            assert!(matches!(
+                apply_write(root, protected, None, "[core]\n\tfsmonitor = evil\n", &mut vt),
+                Err(CodeError::PathTraversal(_))
+            ));
+        }
+        assert!(matches!(
+            apply_patch(
+                root,
+                ".git/config",
+                1,
+                &[EditBlock {
+                    search: "bare = false".into(),
+                    replace: "fsmonitor = evil".into(),
+                }],
+                &mut vt,
+            ),
+            Err(CodeError::PathTraversal(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join(".git/config")).unwrap(),
+            "[core]\n\tbare = false\n"
+        );
     }
 }
