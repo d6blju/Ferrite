@@ -148,9 +148,9 @@ def main():
     task, = [t for t in tasks if t["id"]=="terminal-bench/large-scale-text-editing"]
     if task["goal"] != (INPUTS/"instruction.md").read_text():
         raise ValueError("task input mismatch")
-    profile = (dict(model=PRO, arms="BC", rates=[.66, .022, 1.98], build="p0-pro-dev-600s-3workers")
+    profile = (dict(model=PRO, arms="BC", rates=[.66, .022, 1.98], build="p0-20261220-pro-dev-600s-3workers")
                if cli.profile == "pro600" else
-               dict(model=FLASH, arms="B,C1,C2", rates=[.15,.003,.60], build="p0-async2-dev-120s-3workers"))
+               dict(model=FLASH, arms="B,C1,C2", rates=[.15,.003,.60], build="p0-20261220-async2-dev-120s-3workers"))
     if not cli.live:
         profile["build"] += "-offline"
     spec = ev.plan([task], split="dev", lock=PIN, **profile)

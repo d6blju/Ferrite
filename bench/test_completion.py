@@ -24,7 +24,7 @@ def patch(old, new, version=1, check=""):
 
 class BaselineRepeatTests(unittest.TestCase):
     @staticmethod
-    def reply(action, args, reason, output=1024):
+    def reply(action, args, reason, output=4096):
         call = {"id": "i", "type": "function", "function": {"name": action, "arguments": args}}
         return {"choices": [{"finish_reason": reason,
                              "message": {"role": "assistant", "tool_calls": [call]}}],
@@ -46,7 +46,7 @@ class BaselineRepeatTests(unittest.TestCase):
         with mock_patch("real_llm_bench.post_chat_completion", side_effect=respond):
             result = run_baseline_scenario(task, "", "", "", 0.1, trace=True)
         self.assertTrue(result["passed"])
-        self.assertEqual(result["output_tokens"], 3072)
+        self.assertEqual(result["output_tokens"], 12288)
         self.assertEqual([t["tools"][0]["executed"] for t in result["turn_trace"]], [False, False, True])
 
     def test_repeated_truncations_are_bounded_and_billed(self):
@@ -55,7 +55,7 @@ class BaselineRepeatTests(unittest.TestCase):
         with mock_patch("real_llm_bench.post_chat_completion", return_value=bad):
             result = run_baseline_scenario(task, "", "", "", 0.1, trace=True)
         self.assertEqual(result["status"], "OutputLimit")
-        self.assertEqual((result["turns"], result["output_tokens"]), (3, 3072))
+        self.assertEqual((result["turns"], result["output_tokens"]), (3, 12288))
         self.assertTrue(all(t["truncated"] for t in result["turn_trace"]))
 
     def test_stop_before_third_execution(self):

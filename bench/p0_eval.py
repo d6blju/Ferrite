@@ -28,8 +28,12 @@ def write_new(path, data):
 
 
 def plan(tasks, *, rates, arms="BC", repeats=3, model="deepseek-flash",
-         split="smoke", lock=None, build="local"):
+         split="smoke", lock=None, build="local", output_limit=None):
     """Redact IDs/prompts in public schedules. Bind every measurement to this plan."""
+    if output_limit is None:
+        output_limit = base.MAX_OUTPUT_TOKENS
+    if type(output_limit) is not int or not 1 <= output_limit <= 65536:
+        raise ValueError("invalid output token limit")
     if not tasks or len({t["id"] for t in tasks}) != len(tasks):
         raise ValueError("empty or duplicate task list")
     if isinstance(arms, str) and ("," in arms or arms in ("C1", "C2")):
@@ -49,7 +53,7 @@ def plan(tasks, *, rates, arms="BC", repeats=3, model="deepseek-flash",
     return dict(version=1, cases=cases, split=split, lock=lock, build=build, arms=arms,
                 repeats=repeats, usd_per_million=list(rates), model=model, provider="deepseek",
                 thinking="disabled", repeat_limit=3, turn_limit=base.MAX_TURNS,
-                output_limit=base.MAX_OUTPUT_TOKENS)
+                output_limit=output_limit)
 
 
 def schedule(spec):

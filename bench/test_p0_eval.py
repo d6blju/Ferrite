@@ -34,7 +34,12 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(report["overall"]["common_success"], {})
 
     def test_native_schedule_and_legacy(self):
-        self.assertEqual(ev.plan(self.tasks, rates=[1, 0, 2])["arms"], "BC")
+        default_plan = ev.plan(self.tasks, rates=[1, 0, 2])
+        self.assertEqual(default_plan["arms"], "BC")
+        self.assertEqual(default_plan["output_limit"], 4096)
+        legacy_plan = ev.plan(self.tasks, rates=[1, 0, 2], split="dev", lock="abc",
+                              build="p0-20261214-bc", output_limit=1024)
+        self.assertEqual(legacy_plan["output_limit"], 1024)
         spec = ev.plan(self.tasks[:1], rates=[1, 0, 2], arms="B,C1,C2")
         self.assertEqual([j[2] for j in ev.schedule(spec)], ["B", "C1", "C2", "C1", "C2", "B", "C2", "B", "C1"])
         with patch.object(ev.base, "run_ferrite_scenario", return_value=usage()) as run:

@@ -8,7 +8,7 @@
 
 只读查询（`read`、`find`、`outline`、`mem_read`）允许在同一轮原生回复中并行发出（单轮最多 16 个），运行时按顺序自动批处理并按各 `tool_call_id` 逐条回填结果。任何非只读工具（`write`、`patch`、`exec`、`check`、`batch`、`done`）每轮仍须单独提交一个完整调用；混合只读与副作用调用或同一轮提交多个副作用调用将被结构化错误拒绝。输出触及 token 上限截断时返回 `E:OUTPUT_LIMIT` 提示拆分或缩小范围，拒绝纯文本无工具回复、未知参数和重复字段。
 
-函数结果按原调用 ID 回填。`write` 原语用于新建文件（自动创建父目录、写入版本记为 `v1`）或带 `base` 版本校验的全文件覆写（版本递增，拒绝无变化写入与越界符号链接），与 `patch` 一样计入版本表并触发完成前检查门禁，也支持可选附带 `check`/`cmd`。`find` 支持可选 `path` 子目录/文件范围限定与大文件跳过，`read(sym=...)` 与 `find(kind="def")` 支持 `Class.method` 限定名并在同名多定义时返回 `E:AMBIGUOUS` 候选列表。上下文窗口超出 `--max-event-tokens` 时采用滑动窗口折叠：较早轮次摘要入检查点快照（`CheckpointSnapshot`），保留最近约 40% 预算的完整轮次事件及对应的已读源码区间（`max_event_tokens == 1` 强制全量折叠除外）。批次的步骤只能是 read、find、outline 或 exec，仍按原有守卫和风险规则执行。patch 与 write 单独提交，最后一次相关修改完成后再检查。原生模式在写入后若仍缺成功检查，会在下一轮提示使用 `check`。普通 `exec` 不解除门禁。done.summary 允许非空多行文字，仅作为报告保存。
+函数结果按原调用 ID 回填。`write` 原语用于新建文件（自动创建父目录、写入版本记为 `v1`）或全文件覆写（可选传入 `base` 校验当前版本，版本递增，拒绝无变化写入、越界符号链接及 `.git` 元数据目录写入），与 `patch` 一样计入版本表并触发完成前检查门禁，也支持可选附带 `check`/`cmd`。`find` 支持可选 `path` 子目录/文件范围限定与大文件跳过，`read(sym=...)` 与 `find(kind="def")` 支持 `Class.method` 限定名并在同名多定义时返回 `E:AMBIGUOUS` 候选列表。上下文窗口超出 `--max-event-tokens` 时采用滑动窗口折叠：较早轮次摘要入检查点快照（`CheckpointSnapshot`），保留最近约 40% 预算的完整轮次事件及对应的已读源码区间（`max_event_tokens == 1` 强制全量折叠除外）。批次的步骤只能是 read、find、outline 或 exec，仍按原有守卫和风险规则执行。patch 与 write 单独提交，最后一次相关修改完成后再检查。原生模式在写入后若仍缺成功检查，会在下一轮提示使用 `check`。普通 `exec` 不解除门禁。done.summary 允许非空多行文字，仅作为报告保存。
 
 缺陷修复可同时指定 `--reproduction-program` 和 `--acceptance-program`，指向工作区外两个独立、可信、只读的可执行文件。任务创建前，复现程序退出 1 表示缺陷已复现，退出 0 或异常则拒绝启动。提交时，最新修改先满足运行时检查，再依次要求复现程序和回归程序退出 0。执行目录是工作区，程序需自行加载依赖。恢复任务时校验两程序的路径和文件内容指纹。该选项仅用于有可信复现条件的任务，公开题评分单独在运行器外完成。
 
@@ -173,7 +173,7 @@ done <summary>
 | `E:OOM` | 子任务撞上 cgroup `memory.max` 被杀 |
 | `E:TIMEOUT` | 命令总超时 |
 | `E:IDLE_TIMEOUT` | SSH / WinRM 静默超时（默认 10s） |
-| `E:STALE` | `patch` 或 `write` 的 `base=vN` 与当前版本冲突，或未带 `base` 覆写已存在文件 |
+| `E:STALE` | `patch` 或 `write` 的 `base=vN` 与当前版本冲突，或对不存在的文件指定了 `base` |
 | `E:AMBIGUOUS` | `read <path> sym=<name>` 命中同名多处符号定义，返回带 `Class.method@Lstart-end` 的候选列表 |
 | `E:OUTPUT_LIMIT` | 模型单轮输出因 `max_tokens` 截断导致工具调用未闭合 |
 | `E:PATCH_NO_CHANGE` | 补丁匹配成功，但应用后文件内容完全相同。保留原版本和已读范围，跳过写入与附带验证。可沿用该版本提交有效修改，或单独执行 `check`。 |

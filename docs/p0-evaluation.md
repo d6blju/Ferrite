@@ -17,7 +17,7 @@
 
 B 的索引用正则提取常见定义，默认读 120 行，结果最长 8,192 字符。历史超过 32,768 字符时尝试压到 20,480 字符，保留最近交互。尚未接入独立第三方 Agent，不能据此推算相对成熟产品的收益。
 
-本轮统一为 `deepseek-flash`、非思考、温度 0、最多 64 轮、单次输出上限 1,024 Token。连续相同动作第 3 次执行前终止，已产生的请求计费。每题每组至少 3 次，按题和重复序号轮换组别顺序。A/B 要求函数调用，C 使用自动选择并由运行时拒绝无效动作，D 解析文本。工具说明、系统提示和上下文策略也有差别，C 与 D 的差异不能全归因于序列化格式。
+2026-12-20 起统一为非思考、温度 0、最多 64 轮、B 与 C 单次输出上限统一 4,096 Token，且 A/B 与原生 C 均启用 `tool_choice="required"`（D 解析文本，冻结仅作历史回放）。连续相同动作第 3 次执行前终止，已产生的请求计费。每题每组至少 3 次，按题和重复序号轮换组别顺序。工具说明、系统提示和上下文策略也有差别，C 与 D 的差异不能全归因于序列化格式。
 
 按请求实际用量累计。若输入为 P、其中命中 H、输出 O，估算美元为 `((P-H) × 未命中单价 + H × 命中单价 + O × 输出单价) / 1,000,000`。本次用 [DeepSeek 公开价格表](https://api-docs.deepseek.com/quick_start/pricing) 的标准档作为固定比较口径，依次为 0.15、0.003、0.60。价格变更须另存计划。这里不含机器、镜像、评测器和服务端折扣。旧报告的 0.1 缓存权重仅用于旧的输入诊断指标。
 
@@ -46,11 +46,11 @@ p=bench/.local-p0/catalogs
 sha=6723b1d528aa421fa3b417509a4762ac8dcc4e25cc4a592fa1ec6e8890ca6aa0
 catalog=(--swe "$p/swe.jsonl" --terminal "$p/terminal.jsonl" --lock "$p/tasks.lock" --sha256 "$sha")
 python3 -B bench/public_tasks.py verify "${catalog[@]}"
-python3 -B bench/p0_public.py plan "${catalog[@]}" --split dev --build p0-20261214-bc \
-  --arms BC --rates 0.15 0.003 0.60 --out "$p/dev-bc.plan"
+python3 -B bench/p0_public.py plan "${catalog[@]}" --split dev --build p0-20261220-bc \
+  --arms BC --rates 0.15 0.003 0.60 --out "$p/dev-bc-20261220.plan"
 ```
 
-上面的 BC 开发计划共 72 次，指纹为 `a00edc4b178e6665a83454adebdc78f122c3a4bc5aceefac4590f40d9cfa47f9`。历史 BCD 计划共 108 次，指纹为 `feffbb244fa50a033fa384a361c394e0f7925607253ace3588ea2265d7d5c00a`。生成计划不会调用模型。验证和测试只发汇总，逐项回执、题目、预测补丁和评测器日志放在受控评分端。查看过详细失败轨迹的题转入开发用途，之后换新留出集。
+上面的 `p0-20261220-bc` 开发计划（输出上限 4,096）共 72 次，指纹为 `bb8612275db7e21687fd9b6595d080b4e990fe5d89363d592ae77dd2a7e0e912`。旧版 `p0-20261214-bc`（输出上限 1,024，文件 `dev-bc.plan`，指纹 `a00edc4b178e6665a83454adebdc78f122c3a4bc5aceefac4590f40d9cfa47f9`）及历史 BCD 计划（共 108 次，指纹 `feffbb244fa50a033fa384a361c394e0f7925607253ace3588ea2265d7d5c00a`）仅保留用于复核历史回执，严禁与新构建混用。生成计划不会调用模型。验证和测试只发汇总，逐项回执、题目、预测补丁和评测器日志放在受控评分端。查看过详细失败轨迹的题转入开发用途，之后换新留出集。
 
 ## 执行与判分边界
 
@@ -59,7 +59,7 @@ python3 -B bench/p0_public.py plan "${catalog[@]}" --split dev --build p0-202612
 1. 控制端按 0 起始的计划索引取单。每次仅将一张任务单交给执行环境，控制端保留原件。任务容器内不可见整个题库、解答、隐藏测试或真实 API 凭据。
 
 ```bash
-python3 -B bench/p0_public.py ticket "${catalog[@]}" --split dev --plan "$p/dev-bc.plan" \
+python3 -B bench/p0_public.py ticket "${catalog[@]}" --split dev --plan "$p/dev-bc-20261220.plan" \
   --index 0 --out "$job/ticket.json"
 ```
 
@@ -76,9 +76,9 @@ python3 -B /opt/runner/p0_public.py worker --ticket /in/ticket.json --workspace 
 python3 -B bench/p0_public.py prediction --ticket "$job/ticket.json" \
   --attempt "$job/attempt.json" --out "$job/row.jsonl"
 # 先在外部评测端生成本次的 result，再写入可计分回执
-python3 -B bench/p0_public.py grade --plan "$p/dev-bc.plan" --ticket "$job/ticket.json" \
+python3 -B bench/p0_public.py grade --plan "$p/dev-bc-20261220.plan" --ticket "$job/ticket.json" \
   --attempt "$job/attempt.json" --result "$result" --out "$receipts/$index.json"
-python3 -B bench/p0_eval.py score --plan "$p/dev-bc.plan" --records "$receipts"/*.json \
+python3 -B bench/p0_eval.py score --plan "$p/dev-bc-20261220.plan" --records "$receipts"/*.json \
   --report "$run/report.json"
 ```
 
@@ -89,7 +89,7 @@ python3 -B bench/p0_eval.py score --plan "$p/dev-bc.plan" --records "$receipts"/
 ```bash
 DEEPSEEK_API_KEY=relay-placeholder python3 -B bench/p0_eval.py smoke \
   --base-url http://127.0.0.1:8080/v1 --bin-dir /opt/bin --model deepseek-flash \
-  --build p0-20261214-bc --arms BC --rates 0.15 0.003 0.60 --repeats 3 \
+  --build p0-20261220-bc --arms BC --rates 0.15 0.003 0.60 --repeats 3 \
   --scenario ops_05_queue_backlog --scenario code_04_add_pagination --report "$run/smoke.json"
 ```
 

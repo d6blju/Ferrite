@@ -29,7 +29,8 @@ def make_ticket(spec, tasks, index):
         raise ValueError("job index out of range")
     expected = ev.plan(tasks, rates=spec["usd_per_million"], arms=spec["arms"],
                        repeats=spec["repeats"], model=spec["model"], split=spec["split"],
-                       lock=spec["lock"], build=spec["build"])
+                       lock=spec["lock"], build=spec["build"],
+                       output_limit=spec.get("output_limit"))
     if spec != expected:
         raise ValueError("schedule or task mismatch")
     case, rep, arm = jobs[index]

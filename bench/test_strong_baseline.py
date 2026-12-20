@@ -120,6 +120,8 @@ class StrongLoopTests(unittest.TestCase):
             result = strong.run_strong_baseline_scenario(task, "", "", "test", 0.1, trace=True)
         self.assertTrue(result["passed"])
         self.assertEqual(requests[0]["tools"], strong.STRONG_TOOLS)
+        self.assertEqual(requests[0]["max_tokens"], 4096)
+        self.assertEqual(requests[0]["tool_choice"], "required")
         self.assertIn("1: old", requests[1]["messages"][-1]["content"])
         self.assertEqual(result["turns"], len(result["turn_trace"]))
         self.assertEqual((result["eff_input_tokens"], result["output_tokens"]), (246, 15))

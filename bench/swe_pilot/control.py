@@ -224,7 +224,7 @@ def main():
         catalog / "tasks.lock", PIN, "dev", swe=catalog / "swe.jsonl", terminal=catalog / "terminal.jsonl"
     )
     task, = [t for t in tasks if t["id"] == TASK_ID]
-    build = "p0-pro-swe-sympy-20212-600s" + ("" if args.live else "-offline")
+    build = "p0-20261220-pro-swe-sympy-20212-600s" + ("" if args.live else "-offline")
     spec = ev.plan([task], split="dev", lock=PIN, model=PRO, arms="BC", rates=[0.66, 0.022, 1.98], build=build)
     args.out.mkdir()
     ev.write_new(args.out / "plan.json", spec)
