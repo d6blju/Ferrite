@@ -1,7 +1,7 @@
 //! Local process supervision. A timeout retains the bytes already read.
 use crate::executor::StepRunOutput;
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{io::{AsyncRead, AsyncReadExt}, process::Command};
+use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt}, process::Command};
 
 #[cfg(unix)]
 struct Group(Option<u32>);
@@ -84,6 +84,130 @@ pub async fn run_observed_in(
         }
     };
     StepRunOutput { rc, output, timed_out: false }
+}
+
+async fn drain_capped(
+    mut pipe: impl AsyncRead + Unpin,
+    dst: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<bool> {
+    let mut buf = [0u8; 16384];
+    let mut truncated = false;
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(truncated);
+        }
+        if dst.len() < cap {
+            let take = (cap - dst.len()).min(n);
+            dst.extend_from_slice(&buf[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+}
+
+/// Run an explicit program (no shell) with a clean environment, piped stdin,
+/// process-group timeout termination, and capped stdout/stderr capture.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_program_with_stdin(
+    dir: &Path,
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    stdin_bytes: &[u8],
+    timeout: Duration,
+    max_output_bytes: usize,
+    on_spawn: impl FnOnce(),
+) -> StepRunOutput {
+    let error = |e| StepRunOutput { rc: None, output: format!("E:IO:{e}"), timed_out: false };
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return error(e),
+    };
+    #[cfg(unix)]
+    let mut group = Group(child.id());
+    on_spawn();
+
+    let mut stdin = child.stdin.take();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let result = tokio::time::timeout(timeout, async {
+        let write_stdin = async {
+            if let Some(mut pipe) = stdin.take() {
+                let _ = pipe.write_all(stdin_bytes).await;
+                let _ = pipe.shutdown().await;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let (_, out_res, err_res) = tokio::join!(
+            write_stdin,
+            drain_capped(stdout, &mut out, max_output_bytes),
+            drain_capped(stderr, &mut err, max_output_bytes),
+        );
+        let out_trunc = out_res?;
+        let err_trunc = err_res?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, out_trunc || err_trunc))
+    })
+    .await;
+
+    let mut output = String::from_utf8_lossy(&out).into_owned();
+    if !err.is_empty() {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&String::from_utf8_lossy(&err));
+    }
+
+    match result {
+        Ok(Ok((status, truncated))) => {
+            #[cfg(unix)]
+            {
+                group.0 = None;
+            }
+            if truncated {
+                if !output.is_empty() && !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                output.push_str("...[output capped]...");
+            }
+            StepRunOutput {
+                rc: status.code(),
+                output,
+                timed_out: false,
+            }
+        }
+        Ok(Err(e)) => error(e),
+        Err(_) => {
+            #[cfg(unix)]
+            drop(group);
+            let _ = child.kill().await;
+            StepRunOutput {
+                rc: None,
+                output: format!("E:TIMEOUT partial output:\n{output}"),
+                timed_out: true,
+            }
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

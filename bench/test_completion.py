@@ -638,6 +638,45 @@ class CompletionTests(unittest.TestCase):
         self.assertIn("F:extra.py#v1 L2-3", capture[1][-1]["content"])
         self.assertEqual((self.workspace / "script.vim").read_text(), ":%s/old/new/g\n:wq\n")
 
+    def test_native_probe_readonly_and_explore_subagent(self):
+        capture = []
+        (self.workspace / "data.csv").write_text("k,v\na,1\nb,2\na,3\n")
+        (self.workspace / "mod.py").write_text("def target_marker():\n    return 'NOISY_SUBAGENT_TOKEN_XYZ'\n")
+        self.start([
+            self.fc("probe", script="import csv\nwith open('data.csv') as f:\n    print('rows=', sum(1 for _ in csv.DictReader(f)))"),
+            self.fc("probe", script="open('pwn.txt', 'w').write('bad')"),
+            self.fc("explore", goal="Find target_marker", path=".", max_turns=4),
+            # Subagent turn 1: find/read in isolated context
+            self.fc("read", path="mod.py"),
+            # Subagent turn 2: return concise summary
+            self.fc("done", summary="mod.py:1-2 defines target_marker()"),
+            self.fc("done", summary="verified"),
+        ], capture=capture, native=True)
+        self.assertIn("summary=verified", self.ctl("run", "--wait", "probe and explore"))
+        self.assertIn("rows= 3", capture[1][-1]["content"])
+        self.assertIn("E:PROBE_READONLY", capture[2][-1]["content"])
+        self.assertFalse((self.workspace / "pwn.txt").exists())
+        # Parent request after explore must have the concise summary, NOT the noisy raw subagent read.
+        self.assertIn("mod.py:1-2 defines target_marker()", capture[5][-1]["content"])
+        self.assertNotIn("NOISY_SUBAGENT_TOKEN_XYZ", json.dumps(capture[5]))
+        # Subagent saw only read-only tools (no write/patch/batch/explore).
+        sub_tools = {t["function"]["name"] for t in self.requests[3]["tools"]}
+        self.assertEqual(sub_tools, {"read", "find", "outline", "mem_read", "probe", "exec", "done"})
+        # Timeline events align strictly with p0_actions billing.
+        timeline = json.loads(self.ctl("timeline", "t-1", "--json"))
+        import p0_actions
+        rows = p0_actions.ferrite(timeline, "native", "Completed")
+        self.assertEqual([r["action"] for r in rows], ["probe", "probe", "explore", "read", "done", "done"])
+        # --tool-mode dsl must be rejected on this branch.
+        proc = subprocess.run(
+            [BIN / "ferrited", "--llm", "deepseek", "--tool-mode", "dsl",
+             "--socket", self.root / "dsl.sock", "--data-dir", self.root / "dsl-data"],
+            capture_output=True, text=True, timeout=5,
+            env={"PATH": os.environ["PATH"], "DEEPSEEK_API_KEY": "offline"},
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("disabled", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

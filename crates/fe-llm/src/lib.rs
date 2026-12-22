@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 mod native;
-pub use native::{native_action, native_actions, native_system_prefix};
+pub use native::{explore_system_prefix, native_action, native_actions, native_system_prefix};
 
 pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 
@@ -157,6 +157,7 @@ pub struct OpenAiClient {
     base_url: String,
     max_tokens: u32,
     native_tools: bool,
+    explore_mode: bool,
     thinking_disabled: bool,
 }
 
@@ -173,6 +174,7 @@ impl OpenAiClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             max_tokens: DEFAULT_MAX_TOKENS,
             native_tools: false,
+            explore_mode: false,
             thinking_disabled: false,
         }
     }
@@ -184,6 +186,11 @@ impl OpenAiClient {
 
     pub fn with_native_tools(mut self, enabled: bool) -> Self {
         self.native_tools = enabled;
+        self
+    }
+
+    pub fn with_explore_mode(mut self, enabled: bool) -> Self {
+        self.explore_mode = enabled;
         self
     }
 
@@ -204,7 +211,11 @@ impl OpenAiClient {
         }
         if self.native_tools {
             body["messages"] = Value::Array(native::messages(sections));
-            body["tools"] = native::tools();
+            body["tools"] = if self.explore_mode {
+                native::explore_tools()
+            } else {
+                native::tools()
+            };
             body["tool_choice"] = json!("required");
         } else {
             body["messages"] = Value::Array(Self::dsl_messages(sections));
@@ -535,7 +546,7 @@ mod tests {
         });
         let ev_t2 = native::response_event(&choice_t2_bad_exec, false);
         let err_t2 = native_actions(&ev_t2).unwrap().unwrap_err();
-        assert!(err_t2.contains("use write"), "unexpected error: {err_t2}");
+        assert!(err_t2.contains("use probe") && err_t2.contains("write"), "unexpected error: {err_t2}");
         ctx.append_event(format!("A:2:{ev_t2}"));
         ctx.append_event(format!("E:PARSE:{err_t2}"));
 

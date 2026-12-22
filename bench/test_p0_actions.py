@@ -97,6 +97,47 @@ class ActionTests(unittest.TestCase):
         self.assertNotIn("filter.vim", json.dumps(rows))
         self.assertNotIn("sympy/core", json.dumps(rows))
 
+    def test_probe_and_explore_with_subagent_turns_align_accounting(self):
+        stream = events(
+            ("LlmRequest", "turn=1 in=100 cached=50"),
+            ("LlmResponse", "turn=1 out=20 text=FC:" + json.dumps({
+                "id": "p1", "type": "function",
+                "function": {"name": "probe", "arguments": json.dumps({"script": "print('secret_arg')"})},
+            })),
+            ("StepBegin", "seq=1 cmd=probe python3 (20B)"),
+            ("StepEnd", "seq=1 outcome=ok rc=Some(0) handle=None digest=secret_arg"),
+            ("LlmRequest", "turn=2 in=130 cached=100"),
+            ("LlmResponse", "turn=2 out=18 text=FC:" + json.dumps({
+                "id": "e1", "type": "function",
+                "function": {"name": "explore", "arguments": json.dumps({"goal": "locate private_sym", "path": "src"})},
+            })),
+            ("StepBegin", "seq=2 cmd=explore path=src locate private_sym"),
+            ("LlmRequest", "turn=3 in=90 cached=0"),
+            ("LlmResponse", "turn=3 out=15 text=FC:" + json.dumps({
+                "id": "s1", "type": "function",
+                "function": {"name": "find", "arguments": json.dumps({"pattern": "private_sym", "path": "src"})},
+            })),
+            ("StepBegin", "seq=3 cmd=find private_sym kind=ref path=src"),
+            ("StepEnd", "seq=3 outcome=ok rc=Some(0) handle=None digest=src/a.py:12"),
+            ("LlmRequest", "turn=4 in=140 cached=90"),
+            ("LlmResponse", "turn=4 out=22 text=FC:" + json.dumps({
+                "id": "s2", "type": "function",
+                "function": {"name": "done", "arguments": json.dumps({"summary": "src/a.py:12 defines private_sym"})},
+            })),
+            ("StepEnd", "seq=2 outcome=ok rc=Some(0) handle=None digest=src/a.py:12 defines private_sym"),
+        )
+        rows = actions.ferrite(stream, "native", "Running")
+        self.assertEqual(rows, [
+            actions.row(1, "probe", "ok", 100, 50, 20),
+            actions.row(2, "explore", "ok", 130, 100, 18),
+            actions.row(3, "find", "ok", 90, 0, 15),
+            actions.row(4, "done", "no_step", 140, 90, 22),
+        ])
+        record = dict(turns=4, prompt_tokens=460, cached_tokens=240, output_tokens=75)
+        self.assertEqual(actions.verify(rows, record), rows)
+        self.assertNotIn("secret_arg", json.dumps(rows))
+        self.assertNotIn("private_sym", json.dumps(rows))
+
     def test_no_raw_arguments_and_no_double_count(self):
         trace = [{"turn":1,"input":9,"cached":1,"output":4,
                   "tools":[dict(name="run_shell",command="sensitive",outcome="error"),
