@@ -10,15 +10,11 @@ Ferrite addresses these problems at the runtime layer:
 
 - **Bounded context & cache-friendly prompts** — Keeps the system prefix stable for prompt caching, applies sliding-window context folding (`fe-ctx`), and pages large outputs behind handles queried via `mem_read` (`fe-io`).
 - **Structured code editing** — Provides Tree-sitter outlines, qualified symbol lookup (`Class.method`), scoped `find`, and version-guarded `patch` / `write` operations that prevent stale overwrites and reject edits to `.git` metadata (`fe-code`).
-- **Risk-tiered execution & safety gates** — Classifies shell commands from `R0` (strictly read-only whitelist) to `R3` (approval required), with foreground/async supervision, command auditing, and repeat/no-progress guards (`fe-exec`, `fe-sandbox`).
+- **Read-only `probe` & `explore` tools** — Runs sandboxed multi-step read-only Python inspection scripts (`probe`, enforced with PEP 578 `sys.addaudithook`) to aggregate local files/logs in a single turn, and supports an isolated read-only exploration subagent (`explore`) that returns only a compact summary (≤ 4 KB) to the parent context while logging usage to the parent WAL (`ferrited`).
+- **Risk-tiered execution & safety gates** — Classifies shell commands from `R0` (strictly read-only whitelist) to `R3` (approval required), with foreground/async supervision, command auditing, `.git` metadata write protection, and repeat/short-cycle/no-progress guards (`fe-exec`, `fe-sandbox`).
 - **Crash-safe WAL recovery** — Persists LLM requests, responses, steps, checkpoints, and file versions in an append-only write-ahead log so interrupted tasks recover without replaying completed turns (`fe-wal`, `fe-task`).
 - **Multi-device & integration adapters** — Includes modules for SSH (`fe-ssh`), Windows PowerShell/WinRM/UIA (`fe-win`, `fe-uia`), VM lifecycle (`fe-vm`), device registry & credential vault (`fe-devices`), browser accessibility pruning (`fe-browser`), and messaging gateways (`fe-gateway`).
 - **Reproducible evaluation harness** — Ships a multi-arm Python benchmark and auditing suite (`bench/p0_eval.py`, `bench/real_llm_bench.py`, `bench/p0_actions.py`) comparing strong baselines against Ferrite with exact token, cache-hit, turn, and USD accounting.
-
-## Active Development Branches
-
-- `main`: Frozen baseline runtime with native function calling, versioned `write`/`patch`, sliding-window context folding, hardened `R0` classification, and aligned 4096-token P0 evaluation harness.
-- `feat/probe-explore`: Experimental branch adding sandboxed read-only multi-step Python inspection (`probe`, PEP 578 `sys.addaudithook`), an isolated read-only exploration subagent (`explore`), disabling legacy text DSL / `batch`, and adding short-cycle repeat detection.
 
 ## Repository Structure
 
