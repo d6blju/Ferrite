@@ -1,7 +1,9 @@
 mod deepseek_dsml;
+mod explore;
 mod python_check;
 mod jobs;
 mod observe;
+mod probe;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -83,6 +85,10 @@ struct Cli {
     #[arg(long)]
     model: Option<String>,
 
+    /// Optional cheaper/separate model for read-only `explore` subagents.
+    #[arg(long)]
+    explore_model: Option<String>,
+
     #[arg(long)]
     base_url: Option<String>,
 
@@ -125,7 +131,7 @@ struct Cli {
     reproduction_program: Option<PathBuf>,
 }
 
-struct RuntimeState {
+pub(crate) struct RuntimeState {
     data_dir: PathBuf,
     wal: WalLog,
     pool: HandlePool,
@@ -147,13 +153,14 @@ struct RuntimeState {
 }
 
 #[derive(Clone)]
-struct AppContext {
+pub(crate) struct AppContext {
     sample: Option<observe::Sample>,
     supervise_r2: bool,
     background_after_secs: Option<u64>,
     sync_exec: bool,
     state: Arc<Mutex<RuntimeState>>,
     llm: Arc<dyn LlmClient>,
+    explore_llm: Arc<dyn LlmClient>,
     repeat_limit: Option<u32>,
     allow_dsml: bool,
     native_tools: bool,
@@ -197,6 +204,9 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if cli.tool_mode == Some(ToolMode::Dsl) {
+        return Err("DSL tool mode (--tool-mode dsl) is disabled on this branch; use native tool calling.".into());
+    }
     let supports_native = matches!(cli.llm, LlmBackend::Openai | LlmBackend::Deepseek);
     let native_tools = cli.tool_mode.map_or(supports_native, |m| m == ToolMode::Native);
     if native_tools && !supports_native {
@@ -275,6 +285,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     ) = recover_all_tasks(&entries, &cli.workspace, native_tools);
 
     let llm: Arc<dyn LlmClient> = build_llm_client(&cli, total_completed_turns, native_tools)?;
+    let explore_llm: Arc<dyn LlmClient> = build_explore_llm(&cli, native_tools, &llm)?;
 
     let to_resume: Vec<(String, Option<u32>)> = tasks
         .iter()
@@ -324,6 +335,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = AppContext {
         state,
         llm,
+        explore_llm,
         repeat_limit: cli.repeat_limit,
         sync_exec: cli.sync_exec,
         supervise_r2: cli.supervise_r2,
@@ -444,6 +456,54 @@ fn build_llm_client(
             Ok(Arc::new(OpenAiClient::new(api_key, model, base_url)
                 .with_native_tools(native_tools).with_thinking_disabled(true)))
         }
+    }
+}
+
+fn build_explore_llm(
+    cli: &Cli,
+    native_tools: bool,
+    fallback: &Arc<dyn LlmClient>,
+) -> Result<Arc<dyn LlmClient>, Box<dyn std::error::Error>> {
+    match cli.llm {
+        LlmBackend::Openai => {
+            let api_key = std::env::var("OPENAI_API_KEY")
+                .map_err(|_| "OPENAI_API_KEY env var is required")?;
+            let model = cli
+                .explore_model
+                .clone()
+                .or_else(|| cli.model.clone())
+                .unwrap_or_else(|| "gpt-4o".to_string());
+            let base_url = cli
+                .base_url
+                .clone()
+                .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+            Ok(Arc::new(
+                OpenAiClient::new(api_key, model, base_url)
+                    .with_native_tools(native_tools)
+                    .with_explore_mode(native_tools),
+            ))
+        }
+        LlmBackend::Deepseek => {
+            let api_key = std::env::var("DEEPSEEK_API_KEY")
+                .or_else(|_| std::env::var("OPENAI_API_KEY"))
+                .map_err(|_| "DEEPSEEK_API_KEY or OPENAI_API_KEY env var is required")?;
+            let model = cli
+                .explore_model
+                .clone()
+                .or_else(|| cli.model.clone())
+                .unwrap_or_else(|| "deepseek-chat".to_string());
+            let base_url = cli
+                .base_url
+                .clone()
+                .unwrap_or_else(|| "https://api.deepseek.com/v1".to_string());
+            Ok(Arc::new(
+                OpenAiClient::new(api_key, model, base_url)
+                    .with_native_tools(native_tools)
+                    .with_explore_mode(native_tools)
+                    .with_thinking_disabled(true),
+            ))
+        }
+        LlmBackend::Mock | LlmBackend::Anthropic => Ok(Arc::clone(fallback)),
     }
 }
 
@@ -968,7 +1028,14 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
                 let max_tok = st.max_event_tokens;
                 if let Some(ctx) = st.contexts.get_mut(&task_id) {
                     ctx.append_event(format_step_event(inc.step_seq, outcome, rc, handle.as_deref(), &digest));
-                    fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
+                    fold_if_needed_with_seqs(
+                        &mut st.wal,
+                        ctx,
+                        st.file_versions.get_mut(&task_id),
+                        st.turn_wal_seqs.get(&task_id),
+                        &task_id,
+                        max_tok,
+                    );
                 }
             }
             RecoveryAction::ProbeUncertain => {
@@ -1014,7 +1081,14 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
                         None,
                         &probe_detail,
                     ));
-                    fold_if_needed(&mut st.wal, ctx, st.file_versions.get_mut(&task_id), &task_id, max_tok);
+                    fold_if_needed_with_seqs(
+                        &mut st.wal,
+                        ctx,
+                        st.file_versions.get_mut(&task_id),
+                        st.turn_wal_seqs.get(&task_id),
+                        &task_id,
+                        max_tok,
+                    );
                 }
                 if inc.target == Target::Local && inc.idem_key.ends_with(":job") {
                     drop(guard);
@@ -1041,6 +1115,12 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
     let mut consecutive_parse_errors = 0u32;
     let mut queried = false;
     for _ in 0..64 {
+        {
+            let st = app.state.lock().await;
+            if st.tasks.get(&task_id).is_some_and(|t| t.turns >= 64) {
+                break;
+            }
+        }
         if pending_job.as_ref().is_some_and(|job| queried || !job.running()) {
             last_timeout = pending_job.take().unwrap().collect(&app, &task_id, false).await;
         }
@@ -1168,7 +1248,16 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
             last_timeout = pending_job.take().unwrap().collect(&app, &task_id, true).await;
             continue;
         }
-        if !matches!(calls.as_slice(), [PrimitiveCall::Exec { target: Target::Local, .. }]) {
+        let is_local_exec = matches!(
+            calls.as_slice(),
+            [PrimitiveCall::Exec { target: Target::Local, .. }]
+        );
+        let is_readonly_only = all_readonly_lookups
+            || matches!(
+                calls.as_slice(),
+                [PrimitiveCall::Probe { .. } | PrimitiveCall::Explore { .. }]
+            );
+        if !is_local_exec && !is_readonly_only {
             observe::reset();
         }
         if let Some(limit) = app.repeat_limit {
@@ -1299,6 +1388,16 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
                     |ws, _, _| find_in_workspace_scoped(ws, &pattern, &kind, path.as_deref()),
                 )
                 .await;
+            }
+            PrimitiveCall::Probe { script, timeout_s } => {
+                probe::execute_probe_for_task(&app, &task_id, script, timeout_s).await;
+            }
+            PrimitiveCall::Explore {
+                goal,
+                path,
+                max_turns,
+            } => {
+                explore::execute_explore_for_task(&app, &task_id, goal, path, max_turns).await;
             }
             PrimitiveCall::WriteCode {
                 path,
@@ -1563,7 +1662,7 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
     fail_task(&app, &task_id, "exceeded max 64 turns".to_string()).await;
 }
 
-fn parse_runtime_actions(
+pub(crate) fn parse_runtime_actions(
     raw: &str,
     allow_dsml: bool,
     native: bool,
@@ -1595,6 +1694,19 @@ fn reached_repeat_limit(
     repeated_actions(cached, turn, std::slice::from_ref(action), limit, allow_dsml, false)
 }
 
+fn same_cached_turn(a_reply: &str, b_reply: &str, allow_dsml: bool, native: bool) -> bool {
+    match (
+        parse_runtime_actions(a_reply, allow_dsml, native),
+        parse_runtime_actions(b_reply, allow_dsml, native),
+    ) {
+        (Ok(a), Ok(b)) => {
+            a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| jobs::equivalent(x, y))
+        }
+        (Err(ea), Err(eb)) => ea.to_string() == eb.to_string(),
+        _ => false,
+    }
+}
+
 fn repeated_actions(
     cached_responses: &HashMap<u32, String>,
     turn: u32,
@@ -1606,9 +1718,9 @@ fn repeated_actions(
     if turn < limit {
         return false;
     }
-    (1..limit).all(|offset| {
+    let matches_current = |t: u32| {
         cached_responses
-            .get(&(turn - offset))
+            .get(&t)
             .and_then(|reply| parse_runtime_actions(reply, allow_dsml, native).ok())
             .is_some_and(|prev| {
                 prev.len() == actions.len()
@@ -1617,7 +1729,36 @@ fn repeated_actions(
                         .zip(actions)
                         .all(|(a, b)| jobs::equivalent(a, b))
             })
-    })
+    };
+    if (1..limit).all(|offset| matches_current(turn - offset)) {
+        return true;
+    }
+    // Also catch short repeating cycles (period 2..=6), including repeated
+    // parse-rejected turns inside the cycle (e.g. read -> exec -> reject -> exec).
+    if limit >= 2 {
+        for period in 2..=6u32 {
+            if turn <= (limit - 1) * period {
+                continue;
+            }
+            if !(1..limit).all(|r| matches_current(turn - r * period)) {
+                continue;
+            }
+            let cycle_matched = (1..period).all(|k| {
+                let Some(latest) = cached_responses.get(&(turn - k)) else {
+                    return false;
+                };
+                (1..(limit - 1)).all(|r| {
+                    cached_responses
+                        .get(&(turn - k - r * period))
+                        .is_some_and(|older| same_cached_turn(latest, older, allow_dsml, native))
+                })
+            });
+            if cycle_matched {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 async fn invoke_llm_turn(app: &AppContext, task_id: &str) -> Result<(u32, String), String> {
@@ -1866,7 +2007,7 @@ async fn fail_task(app: &AppContext, task_id: &str, reason: String) {
     let _ = st.wal.sync();
 }
 
-async fn execute_local_shell(ws: &Path, cmd: &str, timeout_secs: u64, dispatch: observe::Dispatch) -> (Option<i32>, String, StepOutcome) {
+pub(crate) async fn execute_local_shell(ws: &Path, cmd: &str, timeout_secs: u64, dispatch: observe::Dispatch) -> (Option<i32>, String, StepOutcome) {
     let audit = dispatch.ticket(cmd);
     if let Err(err) = PathGuard::default().check_command(cmd) {
         audit.skip("denied");
@@ -1884,7 +2025,7 @@ async fn execute_local_shell(ws: &Path, cmd: &str, timeout_secs: u64, dispatch: 
     (output.rc, output.output, outcome)
 }
 
-fn ingest_output(pool: &mut HandlePool, raw: &str) -> (Option<String>, String) {
+pub(crate) fn ingest_output(pool: &mut HandlePool, raw: &str) -> (Option<String>, String) {
     match pool.ingest(raw) {
         Ok(IngestResult::Inline(text)) => (None, text),
         Ok(IngestResult::Paged(preview)) => (Some(preview.handle.clone()), preview.format_compact()),
@@ -1892,7 +2033,7 @@ fn ingest_output(pool: &mut HandlePool, raw: &str) -> (Option<String>, String) {
     }
 }
 
-fn format_step_event(
+pub(crate) fn format_step_event(
     step_seq: u32,
     outcome: StepOutcome,
     rc: Option<i32>,
@@ -3778,9 +3919,40 @@ mod tests {
 
         // Also check parse_runtime_actions for parallel native lookups vs single write.
         let par = "FC:{\"id\":\"k1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.py\\\"}\"},\"extra\":[{\"id\":\"k2\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":\"{\\\"pattern\\\":\\\"b\\\",\\\"path\\\":\\\".\\\"}\"}}]}";
-        assert_eq!(super::parse_runtime_actions(par, true, false).unwrap().len(), 2);
+        assert_eq!(super::parse_runtime_actions(par, false, true).unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeat_limit_detects_short_cycles_including_parse_errors() {
+        let fc_read = "FC:{\"id\":\"r\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.py\\\"}\"}}";
+        let fc_exec1 = "FC:{\"id\":\"e1\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"cmd\\\":\\\"echo 1\\\",\\\"risk\\\":\\\"R0\\\"}\"}}";
+        let fc_reject = "FC:rejected:exec cmd must be one line (no newlines); use probe for multiline read-only Python scripts";
+        let fc_exec2 = "FC:{\"id\":\"e2\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"cmd\\\":\\\"echo 2\\\",\\\"risk\\\":\\\"R0\\\"}\"}}";
+        let read_act = super::parse_runtime_actions(fc_read, false, true).unwrap();
+        let exec2_act = super::parse_runtime_actions(fc_exec2, false, true).unwrap();
+
+        let mut cached = HashMap::new();
+        cached.insert(1, fc_read.to_string());
+        cached.insert(2, fc_exec1.to_string());
+        cached.insert(3, fc_reject.to_string());
+        cached.insert(4, fc_exec2.to_string());
+        // 2nd occurrence of read at turn 5 must not stop yet for limit=3.
+        assert!(!super::repeated_actions(&cached, 5, &read_act, 3, false, true));
+
+        cached.insert(5, fc_read.to_string());
+        cached.insert(6, fc_exec1.to_string());
+        cached.insert(7, fc_reject.to_string());
+        cached.insert(8, fc_exec2.to_string());
+        // 3rd occurrence of read at turn 9 closes 2 full 4-turn cycles -> stop!
+        assert!(super::repeated_actions(&cached, 9, &read_act, 3, false, true));
+        // A different action at turn 9 must not trigger the cycle guard.
+        assert!(!super::repeated_actions(&cached, 9, &exec2_act, 3, false, true));
+
+        // Breaking one step inside the previous cycle must prevent triggering.
+        cached.insert(7, fc_exec1.to_string());
+        assert!(!super::repeated_actions(&cached, 9, &read_act, 3, false, true));
     }
 }
 

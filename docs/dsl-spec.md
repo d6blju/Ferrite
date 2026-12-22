@@ -4,9 +4,13 @@
 
 ### 模型调用入口
 
-`ferrited --llm deepseek` 和 `--llm openai` 默认使用原生函数调用（`tool_choice="required"`，默认输出上限 `max_tokens=4096`）。可通过 `--tool-mode dsl` 显式选择文本协议。Mock 和 Anthropic 当前使用 DSL。原生接口支持 `read`、`find`、`outline`、`mem_read`、`write`、`exec`、`check`、`patch`、`batch` 和 `done`。参数定义见 [native.rs](../crates/fe-llm/src/native.rs)。
+`ferrited --llm deepseek` 和 `--llm openai` 默认使用原生函数调用（`tool_choice="required"`，默认输出上限 `max_tokens=4096`）。当前分支已屏蔽 `--tool-mode dsl` 以及原生 `batch` DSL 工具（底层 `fe-dsl` 代码暂保留以便回退），统一使用原生函数调用。原生接口支持 `read`、`find`、`outline`、`mem_read`、`probe`、`explore`、`write`、`exec`、`check`、`patch` 和 `done`。参数定义见 [native.rs](../crates/fe-llm/src/native.rs)。
 
-只读查询（`read`、`find`、`outline`、`mem_read`）允许在同一轮原生回复中并行发出（单轮最多 16 个），运行时按顺序自动批处理并按各 `tool_call_id` 逐条回填结果。任何非只读工具（`write`、`patch`、`exec`、`check`、`batch`、`done`）每轮仍须单独提交一个完整调用；混合只读与副作用调用或同一轮提交多个副作用调用将被结构化错误拒绝。输出触及 token 上限截断时返回 `E:OUTPUT_LIMIT` 提示拆分或缩小范围，拒绝纯文本无工具回复、未知参数和重复字段。
+只读查询（`read`、`find`、`outline`、`mem_read`）允许在同一轮原生回复中并行发出（单轮最多 16 个），运行时按顺序自动批处理并按各 `tool_call_id` 逐条回填结果。任何非只读或独立上下文工具（`probe`、`explore`、`write`、`patch`、`exec`、`check`、`done`）每轮仍须单独提交一个完整调用；混合只读与副作用调用或同一轮提交多个副作用调用将被结构化错误拒绝。输出触及 token 上限截断时返回 `E:OUTPUT_LIMIT` 提示拆分或缩小范围，拒绝纯文本无工具回复、未知参数和重复字段。
+
+新增两项互补的只读长任务降噪工具：
+- **`probe(script, timeout_s?)`**：在隔离的只读 Python 3 审计钩子沙箱中（禁止写入/修改/删除/建目录/执行子进程/网络/FFI，禁止访问敏感路径，stdin 传脚本不落盘，超时终止进程组，输出上限 256 KiB / 内联 4 KiB）一次性跑完确定性多步过滤、聚合、计数或分支探测，只把精简 stdout 带回主对话。
+- **`explore(goal, path?, max_turns?)`**：针对位置或调用链未知的开放式只读探索，拉起独立上下文、独立版本表与临时句柄池的短命子代理（默认 8 轮，上限 10 轮），仅开放只读工具（`read`/`find`/`outline`/`mem_read`/`probe`/严格 `R0` 的 `exec`/`done`，禁止修改与递归 `explore`）。子代理的中间探索轨迹不进入主对话，结束时仅把“相对路径 + 行号 + 关键原文片段 + 结论”回填主上下文；子代理自身的 LLM 请求仍按父任务 `turn` 顺序写入 WAL 以保持中继计费 1:1 对齐。可通过 `--explore-model <model>` 指定更便宜的独立探索模型（默认复用 `--model`）。
 
 函数结果按原调用 ID 回填。`write` 原语用于新建文件（自动创建父目录、写入版本记为 `v1`）或全文件覆写（可选传入 `base` 校验当前版本，版本递增，拒绝无变化写入、越界符号链接及 `.git` 元数据目录写入），与 `patch` 一样计入版本表并触发完成前检查门禁，也支持可选附带 `check`/`cmd`。`find` 支持可选 `path` 子目录/文件范围限定与大文件跳过，`read(sym=...)` 与 `find(kind="def")` 支持 `Class.method` 限定名并在同名多定义时返回 `E:AMBIGUOUS` 候选列表。上下文窗口超出 `--max-event-tokens` 时采用滑动窗口折叠：较早轮次摘要入检查点快照（`CheckpointSnapshot`），保留最近约 40% 预算的完整轮次事件及对应的已读源码区间（`max_event_tokens == 1` 强制全量折叠除外）。批次的步骤只能是 read、find、outline 或 exec，仍按原有守卫和风险规则执行。patch 与 write 单独提交，最后一次相关修改完成后再检查。原生模式在写入后若仍缺成功检查，会在下一轮提示使用 `check`。普通 `exec` 不解除门禁。done.summary 允许非空多行文字，仅作为报告保存。
 

@@ -110,6 +110,15 @@ pub enum PrimitiveCall {
         kind: String,
         path: Option<String>,
     },
+    Probe {
+        script: String,
+        timeout_s: Option<u64>,
+    },
+    Explore {
+        goal: String,
+        path: Option<String>,
+        max_turns: Option<u8>,
+    },
     WriteCode {
         path: String,
         base: Option<u32>,
@@ -197,6 +206,28 @@ impl PrimitiveCall {
                 Some(p) => format!("find {pattern} kind={kind} path={p}"),
                 None => format!("find {pattern} kind={kind}"),
             },
+            Self::Probe { script, timeout_s } => {
+                let mut hdr = "probe".to_string();
+                if let Some(t) = timeout_s {
+                    hdr.push_str(&format!(" timeout={t}s"));
+                }
+                format!("{hdr}\n<<<SCRIPT\n{script}\n>>>END")
+            }
+            Self::Explore {
+                goal,
+                path,
+                max_turns,
+            } => {
+                let mut hdr = "explore".to_string();
+                if let Some(p) = path {
+                    hdr.push_str(&format!(" path={p}"));
+                }
+                if let Some(n) = max_turns {
+                    hdr.push_str(&format!(" max_turns={n}"));
+                }
+                let single_line = goal.replace('\r', " ").replace('\n', " ");
+                format!("{hdr} {single_line}")
+            }
             Self::WriteCode {
                 path,
                 base,
@@ -280,6 +311,18 @@ pub fn parse_primitive(input: &str) -> Result<PrimitiveCall, DslError> {
     if let Some(rest) = line.strip_prefix("write") {
         if rest.starts_with(char::is_whitespace) {
             return parse_write_block(input);
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("probe") {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return parse_probe_block(input);
+        }
+    }
+
+    if let Some(rest) = line.strip_prefix("explore") {
+        if rest.starts_with(char::is_whitespace) {
+            return parse_explore(rest.trim(), line);
         }
     }
 
@@ -726,6 +769,90 @@ fn parse_write_block(input: &str) -> Result<PrimitiveCall, DslError> {
     })
 }
 
+fn parse_probe_block(input: &str) -> Result<PrimitiveCall, DslError> {
+    let raw_lines: Vec<&str> = input
+        .lines()
+        .filter(|l| !l.trim().starts_with("```"))
+        .collect();
+    let header_idx = raw_lines
+        .iter()
+        .position(|l| !l.trim().is_empty())
+        .ok_or_else(|| DslError::InvalidPrimitive(input.to_string()))?;
+    let header = raw_lines[header_idx].trim_start();
+    let rest = header
+        .strip_prefix("probe")
+        .map(str::trim)
+        .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+
+    let mut timeout_s = None;
+    for tok in rest.split_whitespace() {
+        if let Some(raw_t) = tok.strip_prefix("timeout=").or_else(|| tok.strip_prefix("timeout_s=")) {
+            let trimmed = raw_t.strip_suffix('s').unwrap_or(raw_t);
+            let parsed: u64 = trimmed
+                .parse()
+                .ok()
+                .filter(|&v| (1..=60).contains(&v))
+                .ok_or_else(|| DslError::InvalidPrimitive(header.to_string()))?;
+            if timeout_s.replace(parsed).is_some() {
+                return Err(DslError::InvalidPrimitive(header.to_string()));
+            }
+        } else {
+            return Err(DslError::InvalidPrimitive(header.to_string()));
+        }
+    }
+
+    let body = &raw_lines[header_idx + 1..];
+    let s_idx = single_marker_index(body, "<<<SCRIPT")?;
+    let e_idx = single_marker_index(body, ">>>END")?;
+    if s_idx >= e_idx || body[..s_idx].iter().any(|l| !l.trim().is_empty()) {
+        return Err(DslError::InvalidPrimitive("malformed probe markers".into()));
+    }
+    let script = body[s_idx + 1..e_idx].join("\n");
+    if script.trim().is_empty() {
+        return Err(DslError::InvalidPrimitive("probe requires a nonempty script".into()));
+    }
+    Ok(PrimitiveCall::Probe { script, timeout_s })
+}
+
+fn parse_explore(rest: &str, full: &str) -> Result<PrimitiveCall, DslError> {
+    let mut s = rest.trim_start();
+    let mut path = None;
+    let mut max_turns = None;
+
+    while let Some((tok, tail)) = split_first_token(s) {
+        if let Some(p) = tok.strip_prefix("path=") {
+            if p.is_empty() || path.replace(p.to_string()).is_some() {
+                return Err(DslError::InvalidPrimitive(full.to_string()));
+            }
+            s = tail.trim_start();
+            continue;
+        }
+        if let Some(raw_n) = tok.strip_prefix("max_turns=") {
+            let parsed: u8 = raw_n
+                .parse()
+                .ok()
+                .filter(|&v| (1..=10).contains(&v))
+                .ok_or_else(|| DslError::InvalidPrimitive(full.to_string()))?;
+            if max_turns.replace(parsed).is_some() {
+                return Err(DslError::InvalidPrimitive(full.to_string()));
+            }
+            s = tail.trim_start();
+            continue;
+        }
+        break;
+    }
+
+    let goal = s.trim();
+    if goal.is_empty() {
+        return Err(DslError::InvalidPrimitive("explore requires a goal".into()));
+    }
+    Ok(PrimitiveCall::Explore {
+        goal: goal.to_string(),
+        path,
+        max_turns,
+    })
+}
+
 fn single_marker_index(body: &[&str], marker: &str) -> Result<usize, DslError> {
     let mut matches = body
         .iter()
@@ -948,6 +1075,19 @@ mod tests {
             path: Some("sympy/core".into()),
         };
         assert_eq!(parse_primitive(&fn_scoped.to_dsl()).unwrap(), fn_scoped);
+
+        let prb = PrimitiveCall::Probe {
+            script: "import os\nprint(len(os.listdir('.')))".into(),
+            timeout_s: Some(15),
+        };
+        assert_eq!(parse_primitive(&prb.to_dsl()).unwrap(), prb);
+
+        let exp = PrimitiveCall::Explore {
+            goal: "Locate Zero._eval_power".into(),
+            path: Some("sympy/core".into()),
+            max_turns: Some(6),
+        };
+        assert_eq!(parse_primitive(&exp.to_dsl()).unwrap(), exp);
 
         let wr = PrimitiveCall::WriteCode {
             path: "scripts/apply.vim".into(),

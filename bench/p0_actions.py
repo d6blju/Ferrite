@@ -6,7 +6,7 @@ TOOLS = {"run_shell": "exec", "read_file": "read", "write_file": "write",
          "edit_file": "patch", "repo_map": "outline", "search": "find",
          "mem.read": "mem_read", "B:": "batch"}
 ACTIONS = {"exec", "read", "write", "patch", "find", "outline", "mem_read",
-           "patch_check", "check", "batch", "done", "other", "none"}
+           "probe", "explore", "patch_check", "check", "batch", "done", "other", "none"}
 OUTCOMES = {"ok", "error", "repeated", "rejected", "timeout", "truncated", "blocked",
             "check_required", "no_change", "stale", "ambiguous", "not_found",
             "already_read", "no_step", "check_failed"}

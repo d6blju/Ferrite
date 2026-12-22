@@ -109,7 +109,8 @@ def trial(ticket, complete, key, folder: Path, paths: dict, grade_spec: dict):
                 label = "batch"
             if label not in (
                 "read", "write", "write_file", "exec", "batch", "run_shell", "check", "find",
-                "outline", "read_file", "edit_file", "patch", "done", "repo_map", "search", "mem_read",
+                "outline", "read_file", "edit_file", "patch", "done", "repo_map", "search",
+                "mem_read", "probe", "explore",
             ):
                 label = "other"
             flags = {"n": len(calls_in_reply), "limited": reply["body"]["choices"][0].get("finish_reason") == "length"}
