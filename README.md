@@ -58,7 +58,7 @@ python3 -B -m unittest discover -s bench -p "test_*.py" -v
 ### Run the daemon and submit a task
 
 ```bash
-DEEPSEEK_API_KEY=... ./target/debug/ferrited \
+DEEPSEEK_API_KEY=your-api-key ./target/debug/ferrited \
   --socket /tmp/ferrite.sock \
   --data-dir /tmp/ferrite-data \
   --workspace /path/to/repo \
