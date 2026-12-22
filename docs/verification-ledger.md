@@ -709,3 +709,64 @@ Oracle 路径 `p0-20261214-pro600/pilot/pro600`，本机 `bench/.local-p0/pro600
 - 失败原因分布：B 组 3 次全部在反复读/搜阶段因连续重复调用终止（0 次编辑）；C 组第 1 次因 20 次多工具并发与连续只读探索耗尽 64 轮未编辑，第 3 次因连续重复 `exec` 终止。两次实测已验明 600 秒 + Pro 模型能跑通 SWE-dev，但 C 组在多工具批拒、输出截断与重复探索上仍有明显浪费。
 
 Oracle 路径 `p0-20261214-pro600/swe-dev/live`，本机 `bench/.local-p0/swe-sympy-20212`。
+
+## 20. 2026-12-21/22 `probe` / `explore`、防循环与 `deepseek-flash`（4096）实测
+
+[逐次计量 CSV](p0-probe-20261222.csv) · [沙箱 `probe`](../bins/ferrited/src/probe.rs) · [隔离子代理 `explore`](../bins/ferrited/src/explore.rs)
+
+本节记录 `feat/probe-explore`（已通过 `996bf0b` 合并入 `main`）在 `10.0.0.137` 上的 Linux 离线全量验证与 `deepseek-flash` 真实模型 B/C 对照实测。因 Oracle（`129.146.165.112:22`）本轮连接超时，全部编译与实测改在 `10.0.0.137`（宿主机 Rust 1.99.0 + `ghcr.io/baarai/artex:0.7.1` Debian 12 / Python 3.12.16 容器，只读挂载密钥，未输出密钥内容）完成。
+
+### 20.1 Linux 离线验证与编译缺陷修复
+
+- 本轮在 Linux 上实际编译并运行 `cargo test --workspace && cargo build --bins`，发现并修复 3 处缺陷：
+  1. `crates/fe-llm/src/native.rs`：`batch_dsl_is_disabled_and_text_is_never_promoted` 单测中的临时值借用生命周期错误（`E0716`）；
+  2. `bins/ferrited/src/main.rs`：`sliding_fold_and_wal_recovery_restore_file_versions_and_retained_ranges` 单测误传 `native=false`；
+  3. `bins/ferrited/src/main.rs`：崩溃恢复分支两处 `fold_if_needed` 调用指向仅 `#[cfg(test)]` 可见的函数（此前 `cargo check` 未暴露），已改为带 `turn_seqs` 的 `fold_if_needed_with_seqs`。
+- 修复后 **Rust 115 项测试通过（0 失败）**，全部二进制（`ferrited` / `ferctl` / `ferrite-init`）构建成功且在 Debian 12 容器内运行正常。
+- Python 定向回归（`test_p0_actions`、`test_native_parallel_readonly_and_versioned_write`、`test_native_probe_readonly_and_explore_subagent`）：**9/9 通过**（验证真实 Python 3.12 PEP 578 `sys.addaudithook` 只读拦截 `E:PROBE_READONLY`、`explore` 隔离子代理与只读工具集、WAL 1:1 计费对齐及 `--tool-mode dsl` 拒绝）。
+- Python 全量 `bench/test_*.py`（93 项）：**82 通过、0 跳过、1 失败、10 错误**；10 项错误均为使用 `--tool-mode dsl` 启动的旧 DSL 用例，1 项失败为 `test_native_batch_r2_and_untrusted_replies`（对应已按设计屏蔽的旧 DSL/`batch` 工具），**无非 DSL 回归**。
+
+### 20.2 `deepseek-flash`（4096 上限对齐）Smoke 与内置 16 题双组实测
+
+统一条件：`deepseek-flash`、非思考、单次输出上限 `4,096`、`repeat_limit=3`、最多 `64` 轮，按 DeepSeek 标准单价（每百万 Token 未命中 `$0.15`、命中 `$0.003`、输出 `$0.60`）计量。B 组为对齐 `4,096` 上限的增强对照 `strong_baseline`，C 组为 `ferrited --tool-mode native`（含 `probe`/`explore`，禁用旧 DSL/`batch`）。
+
+| 套件 | 组别 | 通过率 | 总轮数（中位） | 输入含缓存 | 缓存命中 | 输出 | 估计美元 | 单位成功成本 | 中位耗时 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Smoke（2 题×3） | B | 6/6 (100%) | 26 (4.5) | 27,635 | 21,504 | 2,555 | `0.002517` | `0.000420` | — |
+| | C | **6/6 (100%)** | **24 (4.0)** | 44,477 | 38,016 | 2,552 | `0.002614` | `0.000436` | — |
+| Built-in 16 汇总 | B | 13/15\* (86.7%) | 117 (7.0) | 262,643 | 232,064 | 10,727 | `0.011719` | `0.000901` | 4.2s |
+| | C | **16/16 (100%)** | **79 (5.0)** | **187,859** | **162,048** | **7,904** | **`0.009100`** | **`0.000569`** | **4.0s** |
+| └─ 运维（8 题） | B | 6/8 (75.0%) | 70 (7.0) | 203,460 | 182,272 | 6,638 | `0.007708` | `0.001285` | 4.3s |
+| | C | **8/8 (100%)** | **29 (3.5)** | **82,439** | **67,968** | **3,278** | **`0.004341`** | **`0.000543`** | **3.9s** |
+| └─ 编程（8 题） | B | 7/7\* (100%) | 47 (7.0) | 59,183 | 49,792 | 4,089 | `0.004011` | `0.000573` | 4.2s |
+| | C | **8/8 (100%)** | 50 (**5.5**) | 105,420 | 94,080 | 4,626 | `0.004759` | `0.000595` | 4.6s |
+
+\* B 组 `code_07_add_health_test` 触发验证器 15s `TimeoutExpired`（已记为错误，未写入 CSV）。
+
+- **`probe` 显著压缩运维排查成本**：在 Smoke 与 Built-in 16 中共触发 **9 次，9/9 全部成功**（`ops_05` Smoke 3 次 + Built-in 1 次、`ops_01` 3 次、`ops_03` 2 次）。`ops_01_nginx_502` 从 B 11 轮失败变为 C 5 轮通过；`ops_03_service_audit` 从 B 25 轮失败变为 C 4 轮通过。运维 8 题总体轮数 **−58.6%**、总费用 **−43.7%**、每成功题费用 **−57.8%**。
+- **编程短任务基本持平**：每题只需 4–6 轮时未触发 `probe`，C 组工具 schema 略大于 B 组，靠 ~89% 缓存命中将单题费用拉平（`$0.000595` vs `$0.000573`）。
+- **`explore` 触发 0 次**：在全部 40 次 C 组试验（含后续 Holdout）中模型均未主动调用 `explore`。
+
+### 20.3 Holdout 死循环排查与修复重测（`v1` → `v2`）
+
+无公开测试的 Holdout（`holdout_01_timeline_gap`、`holdout_02_disk_units` 各 3 次）首轮 `v1` 两组均为 `0/6`，且 C 组 `holdout_01 r=3` 跑满 **64 轮**（单次 `$0.024634`）。交叉核对轨迹与源码定位出 4 重叠加根因：
+1. `exec` 拒绝多行命令的提示未提及 `probe`，模型被拒（`exec:no_step`）后把整段脚本压成约 3,253-token 单行命令塞进 `exec`；
+2. 该超长输出撑爆上下文触发滑动折叠，丢失刚才的失败上下文；
+3. `repeated_actions` 仅检测周期 1（连续相同），被 `read → exec → no_step → exec` 的 4 步周期绕过；
+4. `observe::reset()` 在每次只读 `read`/`find` 时清空无进展计数，且 `consecutive_parse_errors` 在下轮合法单行 `exec` 后归零。
+
+针对性修复 3 项（已随 `996bf0b` 合入 `main`，并补充单测 `repeat_limit_detects_short_cycles_including_parse_errors`，`fe-llm` 12/12、`ferrited` 21/21 通过）后执行一次 Holdout 重测 `v2`：
+
+| 指标（Holdout 2 题×3，无公开测试） | C 组（v1 修复前） | C 组（v2 修复后） | 变化 | B 组（v2 同期对照） |
+|---|---:|---:|---:|---:|
+| 通过率 | 0/6 | 0/6 | — | 0/6 |
+| 总轮数（中位 / 最大） | 149（17.5 / 64） | **94（13.5 / 30）** | **−36.9%** | 87（15.0 / 20） |
+| 输入含缓存（命中） | 864,155（743,808） | **492,292（425,216）** | **−43.0%** | 439,067（417,396） |
+| 输出 Token | 65,178 | **17,825** | **−72.7%** | 49,064 |
+| 估计美元 | `0.059390` | **`0.022032`** | **−62.9%** | `0.033941`（C 省 35.1%） |
+| 中位耗时 | 30.7s | **14.4s** | **−53.1%** | 33.7s |
+| `no_step` / `truncated` / `exec:error` | 11 / 6 / 16 | **3 / 1 / 1** | 大幅下降 | 0 / 8 / 0 |
+| `probe`（`ok` / `repeated`） | 0 | **16（14 / 2）** | 0 → 16 | 0 |
+
+- `holdout_01 r=3` 从 64 轮 / `$0.024634` 降至 **9 轮 / `$0.001488`**。
+- 两组在零公开测试的 Holdout 上仍均为 `0/6`，`explore` 仍未触发。原始 JSON 报告留存于 `10.0.0.137:/tmp/ferrite-probe-verify/reports/`（`smoke-bc-20261222.json`、`all16-bc-20261222.json`、`holdout-bc-20261222.json`、`holdout-bc-20261222-v2.json`）。
