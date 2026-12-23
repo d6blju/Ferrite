@@ -135,7 +135,20 @@ struct Cli {
     /// daemon's lifetime; a 0600 key file does not.
     #[arg(long)]
     api_key_file: Option<PathBuf>,
+
+    /// On the first repeated action, skip it and tell the model instead of failing
+    /// the task. A second repeat in a row still fails. Off by default (A/B switch).
+    #[arg(long)]
+    repeat_warn: bool,
+
+    /// Before accepting the first `done`, ask once for a requirement-by-requirement
+    /// re-check. Costs one turn per task. Off by default (A/B switch).
+    #[arg(long)]
+    done_checklist: bool,
 }
+
+const REPEAT_WARNING: &str = "E:REPEATED_ACTION_WARNING This action repeats earlier turns and was not run. Repeating it again ends the task. Change the approach: use different input, a different tool, or send done with what you know.";
+const DONE_CHECKLIST: &str = "N:REVIEW_BEFORE_DONE Before finishing, list every requirement in the task, including exclusions, units, ties and edge cases. Confirm each one with evidence you produced in this task. Verify any unconfirmed item with a check or probe, then send done again with the final answer.";
 
 /// Environment variables that may carry LLM credentials. They are removed
 /// from the daemon's environment once clients are built.
@@ -192,6 +205,8 @@ pub(crate) struct RuntimeState {
 
 #[derive(Clone)]
 pub(crate) struct AppContext {
+    repeat_warn: bool,
+    done_checklist: bool,
     sample: Option<observe::Sample>,
     supervise_r2: bool,
     background_after_secs: Option<u64>,
@@ -376,6 +391,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         llm,
         explore_llm,
         repeat_limit: cli.repeat_limit,
+        repeat_warn: cli.repeat_warn,
+        done_checklist: cli.done_checklist,
         sync_exec: cli.sync_exec,
         supervise_r2: cli.supervise_r2,
         background_after_secs: cli.background_after_secs,
@@ -1192,6 +1209,8 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
     let mut last_timeout: Option<String> = None;
     let mut consecutive_parse_errors = 0u32;
     let mut queried = false;
+    let mut repeat_warned = false;
+    let mut checklist_sent = false;
     let mut loop_iters = 0u32;
     loop {
         let turns = {
@@ -1363,6 +1382,16 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
                 if let [PrimitiveCall::Exec { target: Target::Local, cmd, .. }] = calls.as_slice() {
                     dispatch.unwrap().ticket(cmd).skip("repeated");
                 }
+                if app.repeat_warn && !repeat_warned {
+                    repeat_warned = true;
+                    let mut guard = app.state.lock().await;
+                    let st = &mut *guard;
+                    if let Some(ctx) = st.contexts.get_mut(&task_id) {
+                        ctx.append_event(REPEAT_WARNING);
+                    }
+                    fold_state_if_needed(st, &task_id);
+                    continue;
+                }
                 fail_task(
                     &app,
                     &task_id,
@@ -1371,6 +1400,7 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
                 .await;
                 return;
             }
+            repeat_warned = false;
         }
 
         if calls.len() > 1 {
@@ -1547,6 +1577,16 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
                         fail_task(&app, &task_id, reason).await;
                         return;
                     }
+                }
+                if app.done_checklist && !checklist_sent {
+                    checklist_sent = true;
+                    let mut guard = app.state.lock().await;
+                    let st = &mut *guard;
+                    if let Some(ctx) = st.contexts.get_mut(&task_id) {
+                        ctx.append_event(DONE_CHECKLIST);
+                    }
+                    fold_state_if_needed(st, &task_id);
+                    continue;
                 }
                 let mut st = app.state.lock().await;
                 if let Some(wl) = st.work_layers.remove(&task_id) {

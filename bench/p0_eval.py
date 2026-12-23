@@ -12,7 +12,10 @@ import real_llm_bench as base
 import p0_actions
 from strong_baseline import run_strong_baseline_scenario
 
-ARMS = {"A": "whole-file", "B": "strong", "C": "native", "D": "dsl", "C1": "native-sync", "C2": "native-async"}
+ARMS = {"A": "whole-file", "B": "strong", "C": "native", "D": "dsl", "C1": "native-sync", "C2": "native-async",
+        "C3": "native-guards"}
+# Opt-in daemon switches per arm. C3 = C plus the repeat warning and the pre-done checklist.
+ARM_ARGS = {"C3": ("--repeat-warn", "--done-checklist")}
 FIELDS = ("turns", "prompt_tokens", "cached_tokens", "output_tokens", "elapsed_s", "passed")
 
 
@@ -36,7 +39,7 @@ def plan(tasks, *, rates, arms="BC", repeats=3, model="deepseek-flash",
         raise ValueError("invalid output token limit")
     if not tasks or len({t["id"] for t in tasks}) != len(tasks):
         raise ValueError("empty or duplicate task list")
-    if isinstance(arms, str) and ("," in arms or arms in ("C1", "C2")):
+    if isinstance(arms, str) and ("," in arms or arms in ("C1", "C2", "C3")):
         arms = arms.split(",")
     if not arms or len(set(arms)) != len(arms) or set(arms) - ARMS.keys():
         raise ValueError("expected distinct arms A/B/C/D or comma-separated B,C1,C2")
@@ -71,11 +74,12 @@ def trial(task, arm, model, url, key, bin_dir, *, actions=False):
         runner = base.run_baseline_scenario if arm == "A" else run_strong_baseline_scenario
         data = runner(task, url, key, model, 0.1, repeat_limit=3, disable_thinking=True, trace=actions)
     else:
-        mode = {"C": "native", "C1": "native", "C2": "native", "D": "dsl"}[arm]
+        mode = {"C": "native", "C1": "native", "C2": "native", "C3": "native", "D": "dsl"}[arm]
         data = base.run_ferrite_scenario(task, "deepseek", url, key, model, 0.1, bin_dir,
                                          repeat_limit=3, tool_mode=mode, sync_exec=arm == "C1",
                                          background_after_secs=2 if arm == "C2" else None,
-                                         trace="actions" if actions else False)
+                                         trace="actions" if actions else False,
+                                         extra_args=ARM_ARGS.get(arm, ()))
     measured = {k: data[k] for k in FIELDS}
     if actions:
         turns = p0_actions.baseline(data["turn_trace"]) if arm in ("A", "B") else data["actions"]

@@ -83,7 +83,7 @@ class CompletionTests(unittest.TestCase):
         (self.workspace / "value.txt").write_text("old\n")
         self.sock = self.root / "daemon.sock"
 
-    def start(self, actions, verifier=None, fold=False, capture=None, native=False, reproduce=None, timeout=60, sample=None, cwd=None, sync_exec=False, background_after=None, supervise_r2=False):
+    def start(self, actions, verifier=None, fold=False, capture=None, native=False, reproduce=None, timeout=60, sample=None, cwd=None, sync_exec=False, background_after=None, supervise_r2=False, extra_args=()):
         script = self.root / "actions"
         if capture is None:
             script.write_text("\n===\n".join(actions))
@@ -103,6 +103,7 @@ class CompletionTests(unittest.TestCase):
             program.write_text("#!/bin/sh\n" + verifier)
             program.chmod(0o700)
             args.extend(["--acceptance-program", program])
+        args.extend(extra_args)
         if supervise_r2:
             args.append("--supervise-r2")
         if sync_exec:
@@ -429,6 +430,39 @@ class CompletionTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=10)
         self.assertIn("E:REPEATED_ACTION", result.stdout + result.stderr)
         self.assertEqual(self.ctl("timeline", "t-1").count("StepBegin"), 2)
+
+    def test_repeat_warn_gives_one_more_chance(self):
+        calls = [self.fc("read", path="value.txt") for _ in range(3)]
+        for index, call in enumerate(calls):
+            call["message"]["tool_calls"][0]["id"] = f"w-{index}"
+        capture = []
+        self.start(calls + [self.fc("done", summary="stopped repeating")], capture=capture,
+                   native=True, extra_args=["--repeat-warn"])
+        out = self.ctl("run", "--wait", "read")
+        self.assertIn("summary=stopped repeating", out)
+        self.assertEqual(self.ctl("timeline", "t-1").count("StepBegin"), 2)
+        self.assertIn("E:REPEATED_ACTION_WARNING", json.dumps(capture[3]))
+        self.assertNotIn("E:REPEATED_ACTION_WARNING", json.dumps(capture[2]))
+
+    def test_repeat_warn_second_repeat_still_fails(self):
+        calls = [self.fc("read", path="value.txt") for _ in range(4)]
+        for index, call in enumerate(calls):
+            call["message"]["tool_calls"][0]["id"] = f"x-{index}"
+        self.start(calls, capture=[], native=True, extra_args=["--repeat-warn"])
+        result = subprocess.run([BIN / "ferctl", "--socket", self.sock, "run", "--wait", "read"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertIn("E:REPEATED_ACTION", result.stdout + result.stderr)
+        self.assertEqual(self.ctl("timeline", "t-1").count("StepBegin"), 2)
+
+    def test_done_checklist_is_requested_once(self):
+        capture = []
+        self.start([self.fc("done", summary="first"), self.fc("done", summary="final")],
+                   capture=capture, native=True, extra_args=["--done-checklist"])
+        out = self.ctl("run", "--wait", "answer")
+        self.assertIn("summary=final", out)
+        self.assertNotIn("REVIEW_BEFORE_DONE", json.dumps(capture[0]))
+        self.assertIn("REVIEW_BEFORE_DONE", json.dumps(capture[1]))
+        self.assertEqual(len(capture), 2)
 
     def test_rejects_unchecked_failed_and_empty_checks(self):
         self.start([

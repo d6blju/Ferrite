@@ -170,6 +170,8 @@ D（DSL）取消。
 
 ### M1：补 Holdout 缺口（2–3 周）
 
+> 进度（2026-12-23）：失败分类、20 题运维 Holdout、`--repeat-warn` / `--done-checklist`、C3 臂和运行器已完成并通过离线测试。真机 A/B 未跑，缺 API 密钥。详见 [m1-m2-runbook.md](docs/m1-m2-runbook.md)。
+
 目标：解决"没有公开测试时 0/6"。
 
 - 诊断：逐题看 6 次失败轨迹，分清是**找不到答案**、**答案错**还是**没验证就 `done`**。
@@ -178,6 +180,8 @@ D（DSL）取消。
 - **验收**：Holdout（≥ 20 题 × 5 次）C 组通过率显著高于 B，且不低于 B；记录每成功题费用。
 
 ### M2：外部题集与真对手（2–3 周）
+
+> 进度（2026-12-23）：卡住。测试机访问不到 GitHub 和 HuggingFace，没有 Harbor 和第三方 Agent，内存也紧张。需要另一台能上外网的机器，步骤见 [m1-m2-runbook.md](docs/m1-m2-runbook.md) 第 4 节。
 
 - 接入 Terminal-Bench 2 运维子集，跑 A/B/C，每题 5 次。
 - 接入一个第三方 Agent（E 组），同模型同预算。

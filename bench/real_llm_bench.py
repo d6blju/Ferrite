@@ -504,7 +504,7 @@ def wait_sock(sock, daemon):
 
 def run_ferrite_scenario(sc, provider, base_url, api_key, model, cache_weight, bin_dir,
                          trace=False, repeat_limit=DEFAULT_REPEAT_LIMIT, *, tool_mode="dsl",
-                         sync_exec=False, background_after_secs=None):
+                         sync_exec=False, background_after_secs=None, extra_args=()):
     if tool_mode not in ("native", "dsl"):
         raise ValueError("expected native or dsl")
     ferrited = os.path.join(bin_dir, "ferrited")
@@ -535,6 +535,7 @@ def run_ferrite_scenario(sc, provider, base_url, api_key, model, cache_weight, b
                     *(["--sync-exec"] if sync_exec else []),
                     *(["--background-after-secs", str(background_after_secs)] if background_after_secs is not None else []),
                     "--repeat-limit", str(repeat_limit),
+                    *extra_args,
                 ],
                 cwd=ws, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
             )
