@@ -184,6 +184,12 @@ impl TaskState {
                     state.turns = state.turns.max(*turn);
                     state.cached_responses.insert(*turn, response_text.clone());
                 }
+                // Live explore sub-turns advance `turns` without a parent
+                // LlmResponse. Count them in WAL order so a recovered task keeps
+                // the same turn budget; never cache them as parent actions.
+                WalRecord::ExploreLlmResponse { task_id: tid, .. } if tid == task_id => {
+                    state.turns += 1;
+                }
                 WalRecord::StepBegin {
                     task_id: tid,
                     step_seq,

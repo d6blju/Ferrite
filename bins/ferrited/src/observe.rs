@@ -35,23 +35,57 @@ impl Monitor {
         hex::encode(Sha256::new().chain_update(self.key).chain_update(bytes).finalize())
     }
 
-    // Bound the scan. An incomplete observation must never count against the task.
+    // Bound the scan. Skip VCS/build artifact dirs and hash the most recently
+    // changed entries when a repository exceeds SNAPSHOT_LIMIT.
     fn snapshot(&self) -> Option<String> {
+        const SNAPSHOT_LIMIT: usize = 4096;
+        const MAX_WALK_ENTRIES: usize = 65_536;
+        // Build output directories are skipped only at the workspace root, so a
+        // source directory that happens to be named `target` is still observed.
+        const ROOT_ONLY_SKIP_DIRS: &[&str] = &["target"];
+        const SKIP_DIRS: &[&str] = &[
+            ".git",
+            "node_modules",
+            ".venv",
+            "__pycache__",
+            ".tox",
+            ".mypy_cache",
+            ".pytest_cache",
+        ];
         let mut pending = vec![self.root.clone()];
         let mut rows = Vec::new();
+        let mut total_seen = 0usize;
         while let Some(dir) = pending.pop() {
-            for entry in fs::read_dir(dir).ok()? {
+            let at_root = dir == self.root;
+            for entry in fs::read_dir(&dir).ok()? {
                 let entry = entry.ok()?;
                 let path = entry.path();
                 if path == self.data { continue; }
-                if rows.len() >= 4096 { return None; }
                 let m = entry.metadata().ok()?;
-                if m.is_dir() { pending.push(path.clone()); }
-                rows.push((path,m.ino(),m.len(),m.ctime(),m.ctime_nsec()));
+                if m.is_dir() {
+                    let skip = entry.file_name().to_str().is_some_and(|n| {
+                        SKIP_DIRS.contains(&n) || (at_root && ROOT_ONLY_SKIP_DIRS.contains(&n))
+                    });
+                    if skip {
+                        continue;
+                    }
+                    pending.push(path.clone());
+                }
+                total_seen += 1;
+                if total_seen > MAX_WALK_ENTRIES {
+                    return None;
+                }
+                rows.push((path, m.ino(), m.len(), m.ctime(), m.ctime_nsec()));
             }
         }
+        if rows.len() > SNAPSHOT_LIMIT {
+            rows.sort_unstable_by(|a, b| {
+                (b.3, b.4).cmp(&(a.3, a.4)).then_with(|| a.0.cmp(&b.0))
+            });
+            rows.truncate(SNAPSHOT_LIMIT);
+        }
         rows.sort_unstable();
-        Some(self.hash(format!("{rows:?}").as_bytes()))
+        Some(self.hash(format!("{total_seen}:{rows:?}").as_bytes()))
     }
 }
 
@@ -157,10 +191,11 @@ impl Ticket {
         let digest = self.monitor.hash(out.as_bytes());
         self.record(status, rc, after.as_deref(), &format!("\"{digest}\""));
         self.finished = true;
+        if self.kind != "exec" {
+            return;
+        }
         let mut state = self.monitor.streak.lock().unwrap();
-        let Some(after) = after.filter(|a| {
-            self.kind == "exec" && self.before.as_ref() == Some(a)
-        }) else {
+        let Some(after) = after.filter(|a| self.before.as_ref() == Some(a)) else {
             *state = None;
             return;
         };
@@ -217,5 +252,98 @@ impl Sample {
                 && fs::read(&path)?==bytes => Ok(()),
             Err(e)=>Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "ferrite-observe-test-{}-{}-{n}",
+                tag,
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn snapshot_skips_git_and_handles_large_repos() {
+        let ws = TestDir::new("git-ws");
+        let data = TestDir::new("git-data");
+        let git_dir = ws.path().join(".git").join("objects");
+        fs::create_dir_all(&git_dir).unwrap();
+        for i in 0..4100 {
+            fs::write(git_dir.join(format!("obj-{i}")), "g").unwrap();
+        }
+        let m = Monitor::new(ws.path(), data.path(), "snap-git").unwrap();
+        assert!(m.snapshot().is_some(), ".git should be skipped");
+
+        let src = ws.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..4200 {
+            fs::write(src.join(format!("f-{i}.rs")), "fn f() {}\n").unwrap();
+        }
+        let h1 = m.snapshot().expect("large repo snapshot should succeed");
+        let h2 = m.snapshot().expect("unchanged large repo snapshot should succeed");
+        assert_eq!(h1, h2);
+
+        fs::write(src.join("f-0.rs"), "fn f() { let _ = 1; }\n").unwrap();
+        let h3 = m.snapshot().expect("modified large repo snapshot should succeed");
+        assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn snapshot_skips_root_target_but_observes_nested_target() {
+        let ws = TestDir::new("target-ws");
+        let data = TestDir::new("target-data");
+        fs::create_dir_all(ws.path().join("target")).unwrap();
+        fs::create_dir_all(ws.path().join("src").join("target")).unwrap();
+        let m = Monitor::new(ws.path(), data.path(), "snap-target").unwrap();
+
+        let h0 = m.snapshot().unwrap();
+        fs::write(ws.path().join("target").join("build.o"), "x").unwrap();
+        assert_eq!(h0, m.snapshot().unwrap(), "root target/ is build output");
+
+        fs::write(ws.path().join("src").join("target").join("mod.rs"), "x").unwrap();
+        assert_ne!(h0, m.snapshot().unwrap(), "nested target/ is source");
+    }
+
+    #[tokio::test]
+    async fn probe_ticket_does_not_reset_exec_streak() {
+        let ws = TestDir::new("streak-ws");
+        let data = TestDir::new("streak-data");
+        let monitor = Arc::new(Monitor::new(ws.path(), data.path(), "streak-probe").unwrap());
+        CURRENT
+            .scope(monitor, async {
+                let t1 = begin("exec", "grep foo a.txt");
+                t1.finish(Some(1), "no match", false);
+                assert_eq!(streak(), 0);
+
+                let tp = begin("probe", "probe python3 (10B)");
+                tp.finish(Some(0), "ok", false);
+
+                let t2 = begin("exec", "grep bar a.txt");
+                t2.finish(Some(1), "no match", false);
+                assert_eq!(streak(), 2);
+            })
+            .await;
     }
 }

@@ -227,9 +227,8 @@ impl ContextManager {
                     self.checkpoint.registers.handles.push(token);
                 }
             }
-            if let Some(err_part) = ev.split_whitespace().find(|w| w.starts_with("E:")) {
-                self.checkpoint.registers.error =
-                    Some(err_part.trim_start_matches("E:").to_string());
+            if let Some(detail) = extract_error_detail(ev) {
+                self.checkpoint.registers.error = Some(detail);
             }
         }
 
@@ -363,6 +362,33 @@ fn trim_tail(vec: &mut Vec<String>, max_len: usize) {
     if vec.len() > max_len {
         let excess = vec.len() - max_len;
         vec.drain(0..excess);
+    }
+}
+
+fn extract_error_detail(ev: &str) -> Option<String> {
+    const MAX_ERROR_CHARS: usize = 240;
+    let bytes = ev.as_bytes();
+    let mut i = 0;
+    let mut start = None;
+    while i + 1 < bytes.len() {
+        let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if at_boundary && bytes[i] == b'E' && bytes[i + 1] == b':' {
+            start = Some(i + 2);
+            break;
+        }
+        i += 1;
+    }
+    let tail = &ev[start?..];
+    let first_line = tail.split(['\n', '\r']).next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return None;
+    }
+    if first_line.chars().count() > MAX_ERROR_CHARS {
+        let mut s: String = first_line.chars().take(MAX_ERROR_CHARS - 3).collect();
+        s.push_str("...");
+        Some(s)
+    } else {
+        Some(first_line.to_string())
     }
 }
 
@@ -629,5 +655,24 @@ mod tests {
         });
         let rebuilt = ContextManager::rebuild_from_wal("prefix", &entries, "t-slide");
         assert_eq!(ctx.render_sections(), rebuilt.render_sections());
+    }
+
+    #[test]
+    fn maybe_fold_preserves_full_first_line_error_detail() {
+        let mut ctx = ContextManager::new("prefix", "fix bug");
+        ctx.append_event("A:1:exec R0 pytest");
+        ctx.append_event(
+            "O:1:error(rc=1) E:COMPLETION_REVIEW missing empty-input check in parser\nsecond line ignored",
+        );
+        ctx.append_event("A:2:exec R0 pytest -q");
+        ctx.append_event("O:2:ok(rc=0) passed");
+
+        let ckpt = ctx.maybe_fold(1).expect("should fold");
+        assert_eq!(
+            ckpt.registers.error.as_deref(),
+            Some("COMPLETION_REVIEW missing empty-input check in parser")
+        );
+        let parsed = StateRegister::parse_lines(&ckpt.registers.to_lines()).unwrap();
+        assert_eq!(parsed.error, ckpt.registers.error);
     }
 }

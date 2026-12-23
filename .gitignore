@@ -5,3 +5,4 @@ target/
 handles/
 bench/.local-p0/
 __pycache__/
+.env

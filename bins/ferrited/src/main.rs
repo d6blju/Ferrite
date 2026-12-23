@@ -129,6 +129,44 @@ struct Cli {
     /// Bug-fix tasks only. Exit 1 for the known defect before work and 0 after repair.
     #[arg(long, requires = "acceptance_program")]
     reproduction_program: Option<PathBuf>,
+
+    /// Read the LLM API key from this file instead of the environment. Keys
+    /// passed by environment stay visible in /proc/<pid>/environ for the
+    /// daemon's lifetime; a 0600 key file does not.
+    #[arg(long)]
+    api_key_file: Option<PathBuf>,
+}
+
+/// Environment variables that may carry LLM credentials. They are removed
+/// from the daemon's environment once clients are built.
+const SECRET_ENV_VARS: &[&str] = &["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
+
+fn read_api_key(cli: &Cli, vars: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+    if let Some(path) = &cli.api_key_file {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("--api-key-file {}: {e}", path.display()))?;
+        let key = raw.trim();
+        if key.is_empty() {
+            return Err(format!("--api-key-file {} is empty", path.display()).into());
+        }
+        return Ok(key.to_string());
+    }
+    vars.iter()
+        .find_map(|v| std::env::var(v).ok().filter(|k| !k.is_empty()))
+        .ok_or_else(|| format!("{} env var or --api-key-file is required", vars.join(" or ")).into())
+}
+
+/// Drop credential variables from this process and make /proc/<pid>/{environ,mem}
+/// unreadable by other processes of the same non-root user.
+fn harden_daemon_secrets() {
+    for var in SECRET_ENV_VARS {
+        std::env::remove_var(var);
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl(PR_SET_DUMPABLE, 0) only changes this process's dumpable flag.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
 }
 
 pub(crate) struct RuntimeState {
@@ -286,6 +324,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let llm: Arc<dyn LlmClient> = build_llm_client(&cli, total_completed_turns, native_tools)?;
     let explore_llm: Arc<dyn LlmClient> = build_explore_llm(&cli, native_tools, &llm)?;
+    harden_daemon_secrets();
 
     let to_resume: Vec<(String, Option<u32>)> = tasks
         .iter()
@@ -419,8 +458,7 @@ fn build_llm_client(
             Ok(Arc::new(mock))
         }
         LlmBackend::Anthropic => {
-            let api_key = std::env::var("ANTHROPIC_API_KEY")
-                .map_err(|_| "ANTHROPIC_API_KEY env var is required")?;
+            let api_key = read_api_key(cli, &["ANTHROPIC_API_KEY"])?;
             let model = cli
                 .model
                 .clone()
@@ -432,8 +470,7 @@ fn build_llm_client(
             Ok(Arc::new(client))
         }
         LlmBackend::Openai => {
-            let api_key = std::env::var("OPENAI_API_KEY")
-                .map_err(|_| "OPENAI_API_KEY env var is required")?;
+            let api_key = read_api_key(cli, &["OPENAI_API_KEY"])?;
             let model = cli.model.clone().unwrap_or_else(|| "gpt-4o".to_string());
             let base_url = cli
                 .base_url
@@ -442,9 +479,7 @@ fn build_llm_client(
             Ok(Arc::new(OpenAiClient::new(api_key, model, base_url).with_native_tools(native_tools)))
         }
         LlmBackend::Deepseek => {
-            let api_key = std::env::var("DEEPSEEK_API_KEY")
-                .or_else(|_| std::env::var("OPENAI_API_KEY"))
-                .map_err(|_| "DEEPSEEK_API_KEY or OPENAI_API_KEY env var is required")?;
+            let api_key = read_api_key(cli, &["DEEPSEEK_API_KEY", "OPENAI_API_KEY"])?;
             let model = cli
                 .model
                 .clone()
@@ -466,8 +501,7 @@ fn build_explore_llm(
 ) -> Result<Arc<dyn LlmClient>, Box<dyn std::error::Error>> {
     match cli.llm {
         LlmBackend::Openai => {
-            let api_key = std::env::var("OPENAI_API_KEY")
-                .map_err(|_| "OPENAI_API_KEY env var is required")?;
+            let api_key = read_api_key(cli, &["OPENAI_API_KEY"])?;
             let model = cli
                 .explore_model
                 .clone()
@@ -484,9 +518,7 @@ fn build_explore_llm(
             ))
         }
         LlmBackend::Deepseek => {
-            let api_key = std::env::var("DEEPSEEK_API_KEY")
-                .or_else(|_| std::env::var("OPENAI_API_KEY"))
-                .map_err(|_| "DEEPSEEK_API_KEY or OPENAI_API_KEY env var is required")?;
+            let api_key = read_api_key(cli, &["DEEPSEEK_API_KEY", "OPENAI_API_KEY"])?;
             let model = cli
                 .explore_model
                 .clone()
@@ -950,6 +982,39 @@ fn build_timeline(entries: &[WalEntry], task_id: &str) -> Vec<TimelineEvent> {
                 "ApprovalState",
                 format!("seq={step_seq} approved={approved} approver={approver}"),
             )),
+            WalRecord::ExploreLlmRequest {
+                task_id: tid,
+                parent_step_seq,
+                sub_turn,
+                input_tokens,
+                cached_tokens,
+                ..
+            } if tid == task_id => Some((
+                "ExploreLlmRequest",
+                format!("parent_seq={parent_step_seq} sub_turn={sub_turn} in={input_tokens} cached={cached_tokens}"),
+            )),
+            WalRecord::ExploreLlmResponse {
+                task_id: tid,
+                parent_step_seq,
+                sub_turn,
+                response_text,
+                output_tokens,
+            } if tid == task_id => Some((
+                "ExploreLlmResponse",
+                format!("parent_seq={parent_step_seq} sub_turn={sub_turn} out={output_tokens} text={response_text}"),
+            )),
+            WalRecord::ExploreStep {
+                task_id: tid,
+                parent_step_seq,
+                sub_step_seq,
+                rc,
+                outcome,
+                cmd,
+                ..
+            } if tid == task_id => Some((
+                "ExploreStep",
+                format!("parent_seq={parent_step_seq} sub_seq={sub_step_seq} outcome={outcome} rc={rc:?} cmd={cmd}"),
+            )),
             _ => None,
         };
         if let Some((kind, detail)) = item {
@@ -962,6 +1027,15 @@ fn build_timeline(entries: &[WalEntry], task_id: &str) -> Vec<TimelineEvent> {
         }
     }
     out
+}
+
+const MAX_TASK_TURNS: u32 = 64;
+
+fn should_stop_turn_loop(turns: u32, has_pending_cached_turn: bool, loop_iters: u32) -> bool {
+    if loop_iters >= MAX_TASK_TURNS * 4 {
+        return true;
+    }
+    !has_pending_cached_turn && turns >= MAX_TASK_TURNS
 }
 
 async fn drive_task(app: AppContext, task_id: String, cached: Option<u32>) {
@@ -1009,7 +1083,11 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
                 };
                 // Patch/check descriptions are not shell commands. A crash may have
                 // occurred after the write but before the verifier returned.
-                let (rc, raw_out, outcome) = if inc.idem_key.ends_with(":code") || inc.idem_key.ends_with(":job") {
+                let (rc, raw_out, outcome) = if inc.idem_key.ends_with(":code")
+                    || inc.idem_key.ends_with(":job")
+                    || inc.idem_key.ends_with(":explore")
+                    || inc.idem_key.ends_with(":probe")
+                {
                     (None, "E:INTERRUPTED Inspect the current source and run check again.".into(), StepOutcome::Error)
                 } else {
                     execute_local_shell(&ws, &inc.cmd, cmd_timeout, recovered).await
@@ -1114,13 +1192,18 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
     let mut last_timeout: Option<String> = None;
     let mut consecutive_parse_errors = 0u32;
     let mut queried = false;
-    for _ in 0..64 {
-        {
+    let mut loop_iters = 0u32;
+    loop {
+        let turns = {
             let st = app.state.lock().await;
-            if st.tasks.get(&task_id).is_some_and(|t| t.turns >= 64) {
-                break;
-            }
+            st.tasks.get(&task_id).map(|t| t.turns)
+        };
+        if turns.is_some_and(|t| {
+            should_stop_turn_loop(t, pending_cached_turn.is_some(), loop_iters)
+        }) {
+            break;
         }
+        loop_iters += 1;
         if pending_job.as_ref().is_some_and(|job| queried || !job.running()) {
             last_timeout = pending_job.take().unwrap().collect(&app, &task_id, false).await;
         }
@@ -1659,7 +1742,13 @@ async fn drive_inner(app: AppContext, task_id: String, mut pending_cached_turn: 
         }
     }
 
-    fail_task(&app, &task_id, "exceeded max 64 turns".to_string()).await;
+    let turns = app.state.lock().await.tasks.get(&task_id).map_or(0, |t| t.turns);
+    let reason = if turns >= MAX_TASK_TURNS {
+        format!("exceeded max {MAX_TASK_TURNS} turns")
+    } else {
+        format!("E:LOOP_LIMIT {loop_iters} runtime iterations after {turns} model turns")
+    };
+    fail_task(&app, &task_id, reason).await;
 }
 
 pub(crate) fn parse_runtime_actions(
@@ -3953,6 +4042,65 @@ mod tests {
         // Breaking one step inside the previous cycle must prevent triggering.
         cached.insert(7, fc_exec1.to_string());
         assert!(!super::repeated_actions(&cached, 9, &read_act, 3, false, true));
+    }
+
+    #[test]
+    fn turn_loop_checks_actual_turns_not_loop_iters() {
+        assert!(!super::should_stop_turn_loop(40, false, 70));
+        assert!(super::should_stop_turn_loop(64, false, 0));
+        assert!(!super::should_stop_turn_loop(64, true, 0));
+        assert!(super::should_stop_turn_loop(10, false, super::MAX_TASK_TURNS * 4));
+    }
+
+    #[test]
+    fn recover_ignores_explore_subagent_responses() {
+        use super::{RiskLevel, Target, WalEntry, WalRecord};
+        let entries = vec![
+            WalEntry {
+                seq: 1,
+                ts_ms: 1,
+                record: WalRecord::TaskCreated {
+                    task_id: "t-1".into(),
+                    goal: "fix bug".into(),
+                },
+            },
+            WalEntry {
+                seq: 2,
+                ts_ms: 2,
+                record: WalRecord::StepBegin {
+                    task_id: "t-1".into(),
+                    step_seq: 1,
+                    target: Target::Local,
+                    cmd: "explore find bug".into(),
+                    risk: RiskLevel::R0,
+                    idem_key: "t-1:1:explore".into(),
+                },
+            },
+            WalEntry {
+                seq: 3,
+                ts_ms: 3,
+                record: WalRecord::ExploreLlmResponse {
+                    task_id: "t-1".into(),
+                    parent_step_seq: 1,
+                    sub_turn: 1,
+                    response_text: "done subagent finished".into(),
+                    output_tokens: 12,
+                },
+            },
+        ];
+        let ws = std::env::temp_dir().join(format!("ferrite-recover-exp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let (tasks, contexts, _, _, _, total_turns, unstarted) =
+            super::recover_all_tasks(&entries, &ws, true);
+        let _ = std::fs::remove_dir_all(&ws);
+        let task = &tasks["t-1"];
+        assert!(task.cached_responses.is_empty());
+        // Sub-agent turns still count toward the parent's turn budget, as they do live.
+        assert_eq!(task.turns, 1);
+        assert_eq!(total_turns, 0);
+        assert!(!unstarted.contains_key("t-1"));
+        assert!(contexts["t-1"].events().is_empty());
     }
 }
 

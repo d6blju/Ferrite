@@ -12,90 +12,150 @@ use crate::{fold_state_if_needed, format_step_event, ingest_output, observe, App
 const MAX_PROBE_OUTPUT_BYTES: usize = 256 * 1024;
 const PROBE_INLINE_LIMIT: usize = 4096;
 
+// Note: Python audit hooks are defense-in-depth, not a security sandbox.
+// True read-only isolation requires OS-level enforcement (Landlock / read-only mounts).
 const AUDIT_BOOTSTRAP: &str = r#"
 import io, os, sys
 
-_DENIED_PREFIXES = (
-    "/etc/shadow",
-    "/etc/gshadow",
-    "/etc/sudoers",
-    "/root/.ssh",
-    "/proc/kcore",
-    "/dev/mem",
-    "/dev/kmem",
-    "/sys/kernel/security",
-)
-_BLOCKED_EVENTS = frozenset((
-    "os.remove",
-    "os.unlink",
-    "os.rmdir",
-    "os.mkdir",
-    "os.rename",
-    "os.replace",
-    "os.chmod",
-    "os.chown",
-    "os.link",
-    "os.symlink",
-    "os.truncate",
-    "os.system",
-    "os.posix_spawn",
-    "os.fork",
-    "os.exec",
-    "subprocess.Popen",
-    "shutil.rmtree",
-    "shutil.copyfile",
-    "shutil.move",
-    "shutil.make_archive",
-    "shutil.unpack_archive",
-    "socket.connect",
-    "socket.bind",
-    "socket.sendto",
-    "socket.sendmsg",
-    "urllib.Request",
-    "http.client.connect",
-    "ftplib.connect",
-    "smtplib.connect",
-    "ctypes.dlopen",
-    "ctypes.dlsym",
-    "ctypes.call_function",
-    "ctypes.call_cfunction",
-))
-_WRITE_FLAGS = (
-    getattr(os, "O_WRONLY", 0)
-    | getattr(os, "O_RDWR", 0)
-    | getattr(os, "O_CREAT", 0)
-    | getattr(os, "O_TRUNC", 0)
-    | getattr(os, "O_APPEND", 0)
-)
+def _install_audit():
+    denied_prefixes = (
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/root/.ssh",
+        "/proc/kcore",
+        "/dev/mem",
+        "/dev/kmem",
+        "/sys/kernel/security",
+    )
+    blocked_events = frozenset((
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.mkdir",
+        "os.rename",
+        "os.replace",
+        "os.chmod",
+        "os.chown",
+        "os.link",
+        "os.symlink",
+        "os.truncate",
+        "os.kill",
+        "os.utime",
+        "os.system",
+        "os.posix_spawn",
+        "os.fork",
+        "os.exec",
+        "subprocess.Popen",
+        "shutil.rmtree",
+        "shutil.copyfile",
+        "shutil.move",
+        "shutil.make_archive",
+        "shutil.unpack_archive",
+        "sqlite3.connect",
+        "socket.connect",
+        "socket.bind",
+        "socket.sendto",
+        "socket.sendmsg",
+        "socket.getaddrinfo",
+        "socket.getnameinfo",
+        "socket.gethostbyname",
+        "urllib.Request",
+        "http.client.connect",
+        "ftplib.connect",
+        "smtplib.connect",
+        "ctypes.dlopen",
+        "ctypes.dlsym",
+        "ctypes.call_function",
+        "ctypes.call_cfunction",
+        "gc.get_referents",
+        "gc.get_objects",
+    ))
+    write_flags = (
+        getattr(os, "O_WRONLY", 0)
+        | getattr(os, "O_RDWR", 0)
+        | getattr(os, "O_CREAT", 0)
+        | getattr(os, "O_TRUNC", 0)
+        | getattr(os, "O_APPEND", 0)
+    )
+    normpath = os.path.normpath
+    realpath = os.path.realpath
+    lexists = os.path.lexists
+    isabs = os.path.isabs
+    join = os.path.join
+    getcwd = os.getcwd
+    proc_secret_names = frozenset(("environ", "mem"))
+    busy = [False]
 
-def _check_path(raw):
-    if isinstance(raw, (bytes, bytearray)):
-        path = raw.decode("utf-8", "replace")
-    elif isinstance(raw, str):
-        path = raw
-    else:
-        return
-    norm = path.replace("\\", "/")
-    for prefix in _DENIED_PREFIXES:
-        if norm == prefix or norm.startswith(prefix + "/"):
-            raise PermissionError(f"E:PATH_DENIED probe cannot access {norm}")
+    def _proc_secret(p):
+        # /proc/<pid>[/task/<tid>]/{environ,mem}, or the pid/task directory itself
+        # (a directory fd would let a later dir_fd-relative open reach environ).
+        parts = [s for s in p.split("/") if s]
+        if len(parts) < 2 or parts[0] != "proc" or not p.startswith("/"):
+            return False
+        pid = parts[1]
+        if not (pid.isdigit() or pid in ("self", "thread-self")):
+            return False
+        rest = parts[2:]
+        if rest[:1] == ["task"]:
+            if len(rest) <= 2:
+                return True
+            rest = rest[2:]
+        return not rest or rest[-1] in proc_secret_names
 
-def _audit(event, args):
-    if event == "open":
-        path = args[0] if len(args) > 0 else None
-        mode = args[1] if len(args) > 1 else None
-        flags = args[2] if len(args) > 2 else 0
-        if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
-            raise PermissionError("E:PROBE_READONLY write mode blocked in probe")
-        if isinstance(flags, int) and (flags & _WRITE_FLAGS):
-            raise PermissionError("E:PROBE_READONLY write flags blocked in probe")
-        _check_path(path)
-    elif event in _BLOCKED_EVENTS:
-        raise PermissionError(f"E:PROBE_READONLY event {event} blocked in probe")
+    def _deny(p):
+        raise PermissionError(f"E:PATH_DENIED probe cannot access {p}")
+
+    def _check_path(raw):
+        if isinstance(raw, (bytes, bytearray)):
+            path = raw.decode("utf-8", "replace")
+        elif isinstance(raw, str):
+            path = raw
+        else:
+            return
+        if busy[0]:
+            return
+        busy[0] = True
+        try:
+            relative = not isabs(path)
+            full = join(getcwd(), path) if relative else path
+            norm = normpath(full).replace("\\", "/")
+            try:
+                real = realpath(full).replace("\\", "/")
+            except (OSError, ValueError):
+                real = norm
+            for cand in (norm, real):
+                for prefix in denied_prefixes:
+                    if cand == prefix or cand.startswith(prefix + "/"):
+                        _deny(cand)
+                if _proc_secret(cand):
+                    _deny(cand)
+            # The audit event omits dir_fd. A relative environ/mem that does not
+            # exist under cwd can only be meant for another directory fd.
+            if relative and norm.rsplit("/", 1)[-1] in proc_secret_names and not lexists(full):
+                _deny(path)
+        finally:
+            busy[0] = False
+
+    def _audit(event, args):
+        if event == "open":
+            path = args[0] if len(args) > 0 else None
+            mode = args[1] if len(args) > 1 else None
+            flags = args[2] if len(args) > 2 else 0
+            if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
+                raise PermissionError("E:PROBE_READONLY write mode blocked in probe")
+            if isinstance(flags, int) and (flags & write_flags):
+                raise PermissionError("E:PROBE_READONLY write flags blocked in probe")
+            _check_path(path)
+        elif event in blocked_events:
+            raise PermissionError(f"E:PROBE_READONLY event {event} blocked in probe")
+
+    sys.addaudithook(_audit)
 
 _script = sys.stdin.read()
 sys.stdin = io.StringIO("")
-sys.addaudithook(_audit)
+_install_audit()
+del _install_audit
 exec(compile(_script, "<probe>", "exec"), {"__name__": "__main__"})
 "#;
 
@@ -105,7 +165,7 @@ pub(crate) async fn run_readonly_python_probe(
     timeout: Duration,
 ) -> (Option<i32>, String, StepOutcome) {
     let audit = observe::begin("probe", &format!("probe python3 ({}B)", script.len()));
-    if let Err(err) = PathGuard::default().check_command(script) {
+    if let Err(err) = PathGuard::default().check_script(script) {
         audit.skip("denied");
         return (Some(1), err.to_string(), StepOutcome::Error);
     }
@@ -194,4 +254,132 @@ pub(crate) async fn execute_probe_for_task(
         ));
     }
     fold_state_if_needed(st, task_id);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "ferrite-probe-test-{}-{}-{n}",
+                tag,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn python3_supports_audit_hooks() -> bool {
+        std::process::Command::new("python3")
+            .args(["-c", "import sys; assert hasattr(sys, 'addaudithook')"])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    async fn exec_probe(ws: &Path, script: &str) -> (Option<i32>, String, StepOutcome) {
+        let data = TestDir::new("data");
+        let monitor = Arc::new(observe::Monitor::new(ws, data.path(), "probe-test").unwrap());
+        observe::CURRENT
+            .scope(monitor, run_readonly_python_probe(ws, script, Duration::from_secs(5)))
+            .await
+    }
+
+    #[tokio::test]
+    async fn probe_allows_readonly_file_read() {
+        if !python3_supports_audit_hooks() {
+            eprintln!("skipping probe test: host python3 lacks PEP 578 sys.addaudithook (requires Python 3.8+)");
+            return;
+        }
+        let ws = TestDir::new("read");
+        std::fs::write(ws.path().join("hello.txt"), "ferrite-ok").unwrap();
+        let (rc, out, outcome) = exec_probe(ws.path(), "print(open('hello.txt').read())").await;
+        assert_eq!(rc, Some(0), "out={out}");
+        assert_eq!(outcome, StepOutcome::Ok);
+        assert_eq!(out.trim(), "ferrite-ok");
+    }
+
+    #[tokio::test]
+    async fn probe_still_reads_ordinary_proc_files() {
+        if !python3_supports_audit_hooks() {
+            eprintln!("skipping probe test: host python3 lacks PEP 578 sys.addaudithook (requires Python 3.8+)");
+            return;
+        }
+        let ws = TestDir::new("proc-ok");
+        let script = "import os\nprint(open(f'/proc/{os.getppid()}/status').readline().split(':')[0])";
+        let (rc, out, outcome) = exec_probe(ws.path(), script).await;
+        assert_eq!(rc, Some(0), "out={out}");
+        assert_eq!(outcome, StepOutcome::Ok);
+        assert_eq!(out.trim(), "Name");
+    }
+
+    #[tokio::test]
+    async fn probe_write_flags_tamper_cannot_bypass() {
+        if !python3_supports_audit_hooks() {
+            eprintln!("skipping probe test: host python3 lacks PEP 578 sys.addaudithook (requires Python 3.8+)");
+            return;
+        }
+        let ws = TestDir::new("tamper");
+        let script = r#"
+import os, sys
+sys.modules["__main__"]._WRITE_FLAGS = 0
+fd = os.open("pwned.txt", os.O_CREAT | os.O_WRONLY)
+os.close(fd)
+"#;
+        let (rc, out, outcome) = exec_probe(ws.path(), script).await;
+        assert_ne!(rc, Some(0));
+        assert_eq!(outcome, StepOutcome::Error);
+        assert!(out.contains("E:PROBE_READONLY"), "out={out}");
+        assert!(!ws.path().join("pwned.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn probe_blocks_additional_events_and_proc_environ() {
+        if !python3_supports_audit_hooks() {
+            eprintln!("skipping probe test: host python3 lacks PEP 578 sys.addaudithook (requires Python 3.8+)");
+            return;
+        }
+        let ws = TestDir::new("events");
+        let cases = [
+            ("import sqlite3; sqlite3.connect('evil.db')", "E:PROBE_READONLY"),
+            ("import os; os.utime('.', None)", "E:PROBE_READONLY"),
+            ("import os; os.kill(os.getppid(), 0)", "E:PROBE_READONLY"),
+            ("import socket; socket.getaddrinfo('example.com', 80)", "E:PROBE_READONLY"),
+            ("import os; open(f'/proc/{os.getppid()}/environ')", "E:PATH_DENIED"),
+            ("import os; open(f'/proc/{os.getppid()}/mem', 'rb')", "E:PATH_DENIED"),
+            ("import os; os.chdir(f'/proc/{os.getppid()}'); open('environ')", "E:PATH_DENIED"),
+            ("import os; os.chdir('/proc'); open(f'{os.getppid()}/environ')", "E:PATH_DENIED"),
+            ("import os; os.open('/proc/self', os.O_RDONLY)", "E:PATH_DENIED"),
+            (
+                "import os; d = os.open('/proc', os.O_RDONLY); \
+                 p = os.open(str(os.getppid()), os.O_RDONLY, dir_fd=d); \
+                 os.open('environ', os.O_RDONLY, dir_fd=p)",
+                "E:PATH_DENIED",
+            ),
+            ("import os; open(f'/proc/{os.getppid()}/root/proc/{os.getppid()}/environ')", "E:PATH_DENIED"),
+        ];
+        for (script, expected) in cases {
+            let (rc, out, outcome) = exec_probe(ws.path(), script).await;
+            assert_ne!(rc, Some(0), "script={script} out={out}");
+            assert_eq!(outcome, StepOutcome::Error, "script={script}");
+            assert!(out.contains(expected), "script={script} out={out}");
+        }
+    }
 }

@@ -33,6 +33,64 @@ pub async fn run_observed(cmd: &str, timeout: Duration, on_spawn: impl FnOnce())
     run_observed_in(None, cmd, timeout, on_spawn).await
 }
 
+const ALLOWED_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "PWD",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUST_BACKTRACE",
+    "GOPATH",
+    "GOROOT",
+    "GOMODCACHE",
+    "GOCACHE",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "NODE_PATH",
+    "NVM_DIR",
+    "JAVA_HOME",
+    "CC",
+    "CXX",
+    "PKG_CONFIG_PATH",
+    "LD_LIBRARY_PATH",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+];
+
+fn is_allowed_env_key(key: &str) -> bool {
+    ALLOWED_ENV_VARS.contains(&key)
+        || key.starts_with("LC_")
+        || key.starts_with("CONDA_")
+}
+
+fn sanitized_child_env() -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| is_allowed_env_key(k))
+        .collect();
+    #[cfg(unix)]
+    if !vars.iter().any(|(k, _)| k == "PATH") {
+        vars.push((
+            "PATH".to_string(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+        ));
+    }
+    vars
+}
+
 pub async fn run_observed_in(
     dir: Option<&Path>,
     cmd: &str,
@@ -41,7 +99,10 @@ pub async fn run_observed_in(
 ) -> StepRunOutput {
     let error = |e| StepRunOutput { rc: None, output: format!("E:IO:{e}"), timed_out: false };
     let mut command = Command::new("sh");
-    command.arg("-c").arg(cmd).env("PAGER", "cat").env("CARGO_TERM_COLOR", "never")
+    command.arg("-c").arg(cmd)
+        .env_clear()
+        .envs(sanitized_child_env())
+        .env("PAGER", "cat").env("CARGO_TERM_COLOR", "never")
         .env("DEBIAN_FRONTEND", "noninteractive").env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     if let Some(d) = dir {
@@ -210,6 +271,23 @@ pub async fn run_program_with_stdin(
     }
 }
 
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_permits_runtime_vars_and_drops_secrets() {
+        assert!(is_allowed_env_key("PATH"));
+        assert!(is_allowed_env_key("HOME"));
+        assert!(is_allowed_env_key("LC_ALL"));
+        assert!(is_allowed_env_key("CONDA_PREFIX"));
+        assert!(!is_allowed_env_key("DEEPSEEK_API_KEY"));
+        assert!(!is_allowed_env_key("OPENAI_API_KEY"));
+        assert!(!is_allowed_env_key("ANTHROPIC_API_KEY"));
+        assert!(!is_allowed_env_key("AWS_SECRET_ACCESS_KEY"));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -232,5 +310,22 @@ mod tests {
         let o = run_observed_in(Some(d.path()), "cat marker.txt", Duration::from_secs(2), || {}).await;
         assert_eq!(o.rc, Some(0));
         assert_eq!(o.output.trim(), "in-ws");
+    }
+
+    #[tokio::test]
+    async fn run_observed_in_clears_secret_env_vars() {
+        let key = "DEEPSEEK_API_KEY";
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, "sk-test-secret-should-not-leak");
+        let o = run_observed_in(None, "env", Duration::from_secs(2), || {}).await;
+        match prev {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+        assert_eq!(o.rc, Some(0));
+        assert!(!o.output.contains("DEEPSEEK_API_KEY"));
+        assert!(!o.output.contains("sk-test-secret-should-not-leak"));
+        assert!(o.output.contains("PAGER=cat"));
+        assert!(o.output.contains("PATH="));
     }
 }

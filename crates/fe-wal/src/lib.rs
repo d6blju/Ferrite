@@ -116,6 +116,31 @@ pub enum WalRecord {
         task_id: String,
         policy_hash: String,
     },
+    ExploreLlmRequest {
+        task_id: String,
+        parent_step_seq: u32,
+        sub_turn: u32,
+        prompt_hash: String,
+        input_tokens: u64,
+        cached_tokens: u64,
+    },
+    ExploreLlmResponse {
+        task_id: String,
+        parent_step_seq: u32,
+        sub_turn: u32,
+        response_text: String,
+        output_tokens: u64,
+    },
+    ExploreStep {
+        task_id: String,
+        parent_step_seq: u32,
+        sub_step_seq: u32,
+        cmd: String,
+        rc: Option<i32>,
+        handle: Option<String>,
+        digest: String,
+        outcome: StepOutcome,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -452,11 +477,22 @@ impl CostAudit {
                     input_tokens,
                     cached_tokens,
                     ..
+                }
+                | WalRecord::ExploreLlmRequest {
+                    task_id: tid,
+                    input_tokens,
+                    cached_tokens,
+                    ..
                 } if task_id.is_none_or(|t| t == tid) => {
                     audit.total_input_tokens += *input_tokens;
                     audit.total_cached_tokens += *cached_tokens;
                 }
                 WalRecord::LlmResponse {
+                    task_id: tid,
+                    output_tokens,
+                    ..
+                }
+                | WalRecord::ExploreLlmResponse {
                     task_id: tid,
                     output_tokens,
                     ..
@@ -607,6 +643,68 @@ mod tests {
         assert_eq!(audit.total_input_tokens, 1000);
         assert_eq!(audit.total_cached_tokens, 800);
         assert_eq!(audit.total_output_tokens, 40);
+        assert_eq!(audit.turns, 1);
+    }
+
+    #[test]
+    fn explore_records_ignored_by_recovery_and_counted_in_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("explore.wal");
+        let mut wal = WalLog::open(&wal_path).unwrap();
+
+        wal.append(WalRecord::TaskCreated {
+            task_id: "t-exp".into(),
+            goal: "inspect repo".into(),
+        })
+        .unwrap();
+        wal.append(WalRecord::StepBegin {
+            task_id: "t-exp".into(),
+            step_seq: 1,
+            target: Target::Local,
+            cmd: "explore find foo".into(),
+            risk: RiskLevel::R0,
+            idem_key: "t-exp:1:explore".into(),
+        })
+        .unwrap();
+        wal.append(WalRecord::ExploreLlmRequest {
+            task_id: "t-exp".into(),
+            parent_step_seq: 1,
+            sub_turn: 1,
+            prompt_hash: "ph-exp".into(),
+            input_tokens: 500,
+            cached_tokens: 200,
+        })
+        .unwrap();
+        wal.append(WalRecord::ExploreLlmResponse {
+            task_id: "t-exp".into(),
+            parent_step_seq: 1,
+            sub_turn: 1,
+            response_text: "done subagent finished".into(),
+            output_tokens: 30,
+        })
+        .unwrap();
+        wal.append(WalRecord::ExploreStep {
+            task_id: "t-exp".into(),
+            parent_step_seq: 1,
+            sub_step_seq: 1,
+            cmd: "find foo".into(),
+            rc: Some(0),
+            handle: None,
+            digest: "src/foo.rs:1".into(),
+            outcome: StepOutcome::Ok,
+        })
+        .unwrap();
+
+        let (entries, _) = wal.replay().unwrap();
+        let plan = analyze_recovery(&entries, "t-exp");
+        assert!(plan.completed_turns.is_empty());
+        assert_eq!(plan.incomplete_steps.len(), 1);
+        assert_eq!(plan.incomplete_steps[0].idem_key, "t-exp:1:explore");
+
+        let audit = CostAudit::from_entries(&entries, Some("t-exp"));
+        assert_eq!(audit.total_input_tokens, 500);
+        assert_eq!(audit.total_cached_tokens, 200);
+        assert_eq!(audit.total_output_tokens, 30);
         assert_eq!(audit.turns, 1);
     }
 }

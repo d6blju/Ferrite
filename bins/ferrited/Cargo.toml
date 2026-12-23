@@ -24,3 +24,4 @@ clap.workspace = true
 tokio.workspace = true
 sha2.workspace = true
 hex.workspace = true
+libc = "0.2"

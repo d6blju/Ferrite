@@ -127,6 +127,7 @@ pub(crate) async fn execute_explore_for_task(
     let mut last_obs = String::new();
     let mut consecutive_parse_errors = 0u32;
     let mut last_err: Option<String> = None;
+    let mut sub_step_counter = 0u32;
 
     for sub_idx in 0..turn_budget {
         let can_continue = {
@@ -157,31 +158,32 @@ pub(crate) async fn execute_explore_for_task(
             }
         };
 
-        let turn = {
+        let sub_turn = (sub_idx + 1) as u32;
+        {
             let mut guard = app.state.lock().await;
             let st = &mut *guard;
             let Some(task) = st.tasks.get_mut(task_id) else {
                 return;
             };
             task.turns += 1;
-            let turn = task.turns;
-            let _ = st.wal.append(WalRecord::LlmRequest {
+            let _ = st.wal.append(WalRecord::ExploreLlmRequest {
                 task_id: task_id.to_string(),
-                turn,
+                parent_step_seq,
+                sub_turn,
                 prompt_hash,
                 input_tokens: reply.input_tokens,
                 cached_tokens: reply.cached_tokens,
             });
-            let _ = st.wal.append(WalRecord::LlmResponse {
+            let _ = st.wal.append(WalRecord::ExploreLlmResponse {
                 task_id: task_id.to_string(),
-                turn,
+                parent_step_seq,
+                sub_turn,
                 response_text: reply.text.clone(),
                 output_tokens: reply.output_tokens,
             });
-            turn
-        };
+        }
 
-        sub_ctx.append_event(format!("A:{turn}:{}", reply.text.trim()));
+        sub_ctx.append_event(format!("A:{sub_turn}:{}", reply.text.trim()));
 
         let calls = match parse_runtime_actions(&reply.text, app.allow_dsml, app.native_tools) {
             Ok(c) => {
@@ -346,31 +348,25 @@ pub(crate) async fn execute_explore_for_task(
                 (None, raw_out)
             };
 
-            let sub_step_seq = {
+            sub_step_counter += 1;
+            let sub_step_seq = sub_step_counter;
+            {
                 let mut guard = app.state.lock().await;
                 let st = &mut *guard;
-                let Some(task) = st.tasks.get_mut(task_id) else {
+                if !st.tasks.contains_key(task_id) {
                     return;
-                };
-                let seq = task.allocate_step_seq();
-                let _ = st.wal.append(WalRecord::StepBegin {
+                }
+                let _ = st.wal.append(WalRecord::ExploreStep {
                     task_id: task_id.to_string(),
-                    step_seq: seq,
-                    target: Target::Local,
+                    parent_step_seq,
+                    sub_step_seq,
                     cmd: cmd_desc,
-                    risk: RiskLevel::R0,
-                    idem_key: format!("{task_id}:{seq}:explore-sub"),
-                });
-                let _ = st.wal.append(WalRecord::StepEnd {
-                    task_id: task_id.to_string(),
-                    step_seq: seq,
                     rc,
                     handle: handle_opt.clone(),
                     digest: compact.clone(),
                     outcome,
                 });
-                seq
-            };
+            }
 
             let ev = format_step_event(
                 sub_step_seq,

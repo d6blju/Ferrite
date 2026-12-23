@@ -58,7 +58,10 @@ python3 -B -m unittest discover -s bench -p "test_*.py" -v
 ### Run the daemon and submit a task
 
 ```bash
-DEEPSEEK_API_KEY=your-api-key ./target/debug/ferrited \
+install -m 600 /dev/null ~/.ferrite-key && printf '%s' "$DEEPSEEK_API_KEY" > ~/.ferrite-key
+
+./target/debug/ferrited \
+  --api-key-file ~/.ferrite-key \
   --socket /tmp/ferrite.sock \
   --data-dir /tmp/ferrite-data \
   --workspace /path/to/repo \
@@ -68,6 +71,8 @@ DEEPSEEK_API_KEY=your-api-key ./target/debug/ferrited \
 
 ./target/debug/ferctl --socket /tmp/ferrite.sock run --wait "Inspect and summarize failing tests"
 ```
+
+Prefer `--api-key-file` over `DEEPSEEK_API_KEY=...`: a key passed in the environment stays readable in `/proc/<pid>/environ` for the daemon's lifetime. Run `ferrited` as a non-root user so its `PR_SET_DUMPABLE=0` hardening keeps other processes out of its `/proc/<pid>/{environ,mem}`.
 
 ## Documentation
 

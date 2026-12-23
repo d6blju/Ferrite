@@ -36,6 +36,68 @@ impl Default for PathGuard {
     }
 }
 
+/// Per-process files under `/proc` that expose another process's secrets.
+const PROC_SECRET_NAMES: &[&str] = &["environ", "mem"];
+
+fn is_denied_proc_environ(s: &str) -> bool {
+    let norm = s.replace('\\', "/");
+    let Some(idx) = norm.find("/proc/") else {
+        return false;
+    };
+    let tail = &norm[idx + "/proc/".len()..];
+    tail.split('/').skip(1).any(|seg| {
+        let seg = seg.trim_end_matches([')', ',', ';', '\'', '"', '}', '`']);
+        PROC_SECRET_NAMES.iter().any(|name| glob_may_match(seg, name))
+    })
+}
+
+/// Conservative shell-glob test: could `pat` (with `*`, `?`, `[...]`) expand to `name`?
+/// A bracket class is treated as any single character.
+fn glob_may_match(pat: &str, name: &str) -> bool {
+    let mut p: Vec<Option<char>> = Vec::new(); // None = `?` / class, Some('*') handled below
+    let mut stars: Vec<bool> = Vec::new();
+    let mut chars = pat.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => {
+                p.push(None);
+                stars.push(true);
+            }
+            '?' => {
+                p.push(None);
+                stars.push(false);
+            }
+            '[' => {
+                for c2 in chars.by_ref() {
+                    if c2 == ']' {
+                        break;
+                    }
+                }
+                p.push(None);
+                stars.push(false);
+            }
+            other => {
+                p.push(Some(other));
+                stars.push(false);
+            }
+        }
+    }
+    let n: Vec<char> = name.chars().collect();
+    // dp[i][j]: p[..i] matches n[..j]
+    let mut dp = vec![vec![false; n.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        for j in 0..=n.len() {
+            dp[i][j] = if stars[i - 1] {
+                dp[i - 1][j] || (j > 0 && dp[i][j - 1])
+            } else {
+                j > 0 && dp[i - 1][j - 1] && p[i - 1].is_none_or(|c| c == n[j - 1])
+            };
+        }
+    }
+    dp[p.len()][n.len()]
+}
+
 impl PathGuard {
     pub fn new(allowed_roots: Vec<PathBuf>) -> Self {
         Self {
@@ -51,6 +113,9 @@ impl PathGuard {
                 return Err(SandboxError::PathDenied(s));
             }
         }
+        if is_denied_proc_environ(&s) {
+            return Err(SandboxError::PathDenied(s));
+        }
         if !self.allowed_roots.is_empty() && path.is_absolute() {
             let allowed = self.allowed_roots.iter().any(|root| path.starts_with(root));
             if !allowed {
@@ -62,20 +127,55 @@ impl PathGuard {
 
     /// Scan shell command tokens for denied sensitive paths or parent directory escapes.
     pub fn check_command(&self, cmd: &str) -> Result<(), SandboxError> {
+        self.check_tokens(cmd, true)
+    }
+
+    /// Token scan for non-shell source text (a `probe` script). Skips the
+    /// shell-only bare-name rule, which would flag ordinary identifiers such
+    /// as `mem`; the probe's own audit hook resolves real paths instead.
+    pub fn check_script(&self, script: &str) -> Result<(), SandboxError> {
+        self.check_tokens(script, false)
+    }
+
+    fn check_tokens(&self, cmd: &str, shell: bool) -> Result<(), SandboxError> {
+        // Shell quoting splices words (`envir""on`, `/proc/1/env\iron`), so
+        // compare tokens with quotes and backslashes removed.
+        let unquoted = cmd.replace(['\'', '"', '\\'], "");
+        let mentions_proc = shell && unquoted.contains("/proc");
         for raw_tok in cmd.split_whitespace() {
-            let tok = raw_tok.trim_matches(|c| c == '\'' || c == '"' || c == ';');
+            let tok = raw_tok.trim_matches(|c| {
+                matches!(c, '\'' | '"' | ';' | '(' | ')' | ',' | '[' | ']')
+            });
             if tok.is_empty() {
                 continue;
             }
-            for denied in &self.denied_prefixes {
-                if tok == *denied
-                    || tok.starts_with(&format!("{denied}/"))
-                    || tok.contains(denied)
+            let tok_norm = tok.replace(['\'', '"', '\\'], "");
+            // `cd /proc/1 && cat environ`, `find /proc -name 'env*'`: a bare
+            // secret name in a command that touches /proc.
+            if mentions_proc {
+                let last = tok_norm
+                    .rsplit(['/', '=', '<', '>', '|', '&', ';', '(', ')'])
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("");
+                if !last.is_empty()
+                    && last != "*"
+                    && PROC_SECRET_NAMES.iter().any(|name| glob_may_match(last, name))
                 {
                     return Err(SandboxError::PathDenied(tok.to_string()));
                 }
             }
-            if tok.contains("../..") {
+            for denied in &self.denied_prefixes {
+                if tok_norm == *denied
+                    || tok_norm.starts_with(&format!("{denied}/"))
+                    || tok_norm.contains(denied)
+                {
+                    return Err(SandboxError::PathDenied(tok.to_string()));
+                }
+            }
+            if is_denied_proc_environ(&tok_norm) {
+                return Err(SandboxError::PathDenied(tok.to_string()));
+            }
+            if tok_norm.contains("../..") {
                 return Err(SandboxError::PathDenied(tok.to_string()));
             }
         }
@@ -311,8 +411,78 @@ mod tests {
             g.check_command("cat ../../etc/passwd"),
             Err(SandboxError::PathDenied(_))
         ));
+        assert!(matches!(
+            g.check_path(Path::new("/proc/self/environ")),
+            Err(SandboxError::PathDenied(_))
+        ));
+        assert!(matches!(
+            g.check_path(Path::new("/proc/1234/environ")),
+            Err(SandboxError::PathDenied(_))
+        ));
+        assert!(matches!(
+            g.check_command("cat /proc/1/environ"),
+            Err(SandboxError::PathDenied(_))
+        ));
         assert!(g.check_command("ls /tmp/ws").is_ok());
 
+        let sc = SeccompPolicy::default();
+        assert!(!sc.is_allowed_syscall("ptrace"));
+        assert!(sc.is_allowed_syscall("read"));
+    }
+
+    #[test]
+    fn path_guard_blocks_proc_secret_evasions() {
+        let g = PathGuard::default();
+        for cmd in [
+            "cat /proc/1/env*",
+            "cat /proc/1/e?viron",
+            "cat /proc/1/[e]nviron",
+            "cat /proc/self/mem",
+            "cat /proc/1/task/1/environ",
+            "cat /proc/1/envir\"\"on",
+            "cat /proc/1/env\\iron",
+            "cd /proc/1 && cat environ",
+            "cd /proc/1; tr '\\0' '\\n' < environ",
+            "find /proc -name 'env*'",
+            "cat</proc/1/environ",
+        ] {
+            assert!(
+                matches!(g.check_command(cmd), Err(SandboxError::PathDenied(_))),
+                "should deny: {cmd}"
+            );
+        }
+        for cmd in [
+            "cat /proc/meminfo",
+            "cat /proc/1/status",
+            "ls /proc/*/",
+            "grep -c processor /proc/cpuinfo",
+            "cat environ",
+            "free -m",
+        ] {
+            assert!(g.check_command(cmd).is_ok(), "should allow: {cmd}");
+        }
+        // probe scripts skip the shell bare-name rule but keep path checks.
+        assert!(g
+            .check_script("mem = open('/proc/meminfo').read()\nprint(mem)")
+            .is_ok());
+        assert!(matches!(
+            g.check_script("open(f'/proc/{pid}/environ')"),
+            Err(SandboxError::PathDenied(_))
+        ));
+    }
+
+    #[test]
+    fn glob_may_match_is_conservative() {
+        assert!(glob_may_match("environ", "environ"));
+        assert!(glob_may_match("*", "environ"));
+        assert!(glob_may_match("e*n", "environ"));
+        assert!(glob_may_match("[a-z]nviron", "environ"));
+        assert!(!glob_may_match("meminfo", "mem"));
+        assert!(!glob_may_match("status", "environ"));
+    }
+
+    #[test]
+    fn seccomp_defaults_still_hold() {
         let sc = SeccompPolicy::default();
         assert!(!sc.is_allowed_syscall("ptrace"));
         assert!(sc.is_allowed_syscall("read"));
