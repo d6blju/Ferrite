@@ -9,6 +9,7 @@ use fe_wal::WalRecord;
 
 use crate::{fold_state_if_needed, format_step_event, ingest_output, observe, AppContext};
 
+const MAX_PROBE_SCRIPT_BYTES: usize = 32 * 1024;
 const MAX_PROBE_OUTPUT_BYTES: usize = 256 * 1024;
 const PROBE_INLINE_LIMIT: usize = 4096;
 
@@ -165,6 +166,18 @@ pub(crate) async fn run_readonly_python_probe(
     timeout: Duration,
 ) -> (Option<i32>, String, StepOutcome) {
     let audit = observe::begin("probe", &format!("probe python3 ({}B)", script.len()));
+    if script.len() > MAX_PROBE_SCRIPT_BYTES {
+        audit.skip("script_too_large");
+        return (
+            Some(1),
+            format!(
+                "E:PROBE_SCRIPT_TOO_LARGE script is {} bytes (max {} bytes)",
+                script.len(),
+                MAX_PROBE_SCRIPT_BYTES
+            ),
+            StepOutcome::Error,
+        );
+    }
     if let Err(err) = PathGuard::default().check_script(script) {
         audit.skip("denied");
         return (Some(1), err.to_string(), StepOutcome::Error);
@@ -188,14 +201,24 @@ pub(crate) async fn run_readonly_python_probe(
         || audit.spawned(),
     )
     .await;
-    audit.finish(output.rc, &output.output, output.timed_out);
-    let outcome = match output.rc {
-        _ if output.timed_out => StepOutcome::Timeout,
-        Some(0) => StepOutcome::Ok,
-        Some(137) => StepOutcome::Oom,
-        _ => StepOutcome::Error,
+    let capped = !output.timed_out && output.output.ends_with("...[output capped]...");
+    let (rc, final_out, outcome) = if capped {
+        let out = format!(
+            "{}\nE:PROBE_OUTPUT_CAPPED output exceeded {MAX_PROBE_OUTPUT_BYTES} bytes; narrow the query or aggregate in Python before printing.",
+            output.output
+        );
+        (Some(1), out, StepOutcome::Error)
+    } else {
+        let outcome = match output.rc {
+            _ if output.timed_out => StepOutcome::Timeout,
+            Some(0) => StepOutcome::Ok,
+            Some(137) => StepOutcome::Oom,
+            _ => StepOutcome::Error,
+        };
+        (output.rc, output.output, outcome)
     };
-    (output.rc, output.output, outcome)
+    audit.finish(rc, &final_out, output.timed_out);
+    (rc, final_out, outcome)
 }
 
 pub(crate) async fn execute_probe_for_task(
@@ -381,5 +404,30 @@ os.close(fd)
             assert_eq!(outcome, StepOutcome::Error, "script={script}");
             assert!(out.contains(expected), "script={script} out={out}");
         }
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_oversized_script() {
+        let ws = TestDir::new("big-script");
+        let script = "#".repeat(MAX_PROBE_SCRIPT_BYTES + 1);
+        let (rc, out, outcome) = exec_probe(ws.path(), &script).await;
+        assert_eq!(rc, Some(1));
+        assert_eq!(outcome, StepOutcome::Error);
+        assert!(out.contains("E:PROBE_SCRIPT_TOO_LARGE"), "out={out}");
+    }
+
+    #[tokio::test]
+    async fn probe_caps_oversized_output_with_marker() {
+        if !python3_supports_audit_hooks() {
+            eprintln!("skipping probe test: host python3 lacks PEP 578 sys.addaudithook (requires Python 3.8+)");
+            return;
+        }
+        let ws = TestDir::new("big-out");
+        let (rc, out, outcome) = exec_probe(ws.path(), "print('A' * 300000)").await;
+        assert_eq!(rc, Some(1), "out_len={}", out.len());
+        assert_eq!(outcome, StepOutcome::Error);
+        assert!(out.contains("...[output capped]..."));
+        assert!(out.contains("E:PROBE_OUTPUT_CAPPED"));
+        assert!(out.len() <= MAX_PROBE_OUTPUT_BYTES + 256, "out_len={}", out.len());
     }
 }

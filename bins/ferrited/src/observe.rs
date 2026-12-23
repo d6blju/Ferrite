@@ -346,4 +346,45 @@ mod tests {
             })
             .await;
     }
+
+    #[tokio::test]
+    async fn large_10k_repo_triggers_no_progress_and_measures_snapshot_latency() {
+        let ws = TestDir::new("10k-ws");
+        let data = TestDir::new("10k-data");
+        for d in 0..100 {
+            let sub = ws.path().join(format!("d{d:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..100 {
+                fs::write(sub.join(format!("f{f:02}.txt")), "seed\n").unwrap();
+            }
+        }
+        let m = Monitor::new(ws.path(), data.path(), "snap-10k").unwrap();
+        let t0 = Instant::now();
+        let snap = m.snapshot();
+        let elapsed = t0.elapsed();
+        eprintln!("10k-file snapshot took {}ms", elapsed.as_millis());
+        assert!(snap.is_some(), "10k-file repo snapshot must succeed");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "10k-file snapshot too slow: {elapsed:?}"
+        );
+
+        let monitor = Arc::new(m);
+        CURRENT
+            .scope(monitor, async {
+                let t1 = begin("exec", "grep foo d00/f00.txt");
+                t1.finish(Some(1), "no match", false);
+                assert_eq!(streak(), 0);
+
+                let t2 = begin("exec", "grep bar d00/f00.txt");
+                t2.finish(Some(1), "no match", false);
+                assert_eq!(streak(), 2);
+
+                fs::write(ws.path().join("d00").join("f00.txt"), "changed\n").unwrap();
+                let t3 = begin("exec", "grep baz d00/f00.txt");
+                t3.finish(Some(1), "no match", false);
+                assert_eq!(streak(), 0);
+            })
+            .await;
+    }
 }

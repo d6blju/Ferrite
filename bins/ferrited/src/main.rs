@@ -4102,6 +4102,124 @@ mod tests {
         assert!(!unstarted.contains_key("t-1"));
         assert!(contexts["t-1"].events().is_empty());
     }
+
+    #[test]
+    fn holdout01_short_cycle_replay_stops_before_64_turns() {
+        // Synthetic 3-turn repeating sequence modeled after the shape of
+        // holdout_01 r=3 (read -> exec -> parse error), not the raw log.
+        // Short-cycle detection at limit=3 must stop on turn 7 rather than burning all 64 turns.
+        let fc_read = r#"FC:{"id":"r","type":"function","function":{"name":"read","arguments":"{\"path\":\"solver.py\"}"}}"#;
+        let fc_exec = r#"FC:{"id":"e","type":"function","function":{"name":"exec","arguments":"{\"cmd\":\"python3 -m pytest\",\"risk\":\"R0\"}"}}"#;
+        let fc_reject = "FC:rejected:exec cmd must be one line (no newlines); use probe for multiline read-only Python scripts";
+        let pattern = [fc_read, fc_exec, fc_reject];
+
+        let mut cached = HashMap::new();
+        let mut stopped_turn = None;
+        for turn in 1..=64u32 {
+            let reply = pattern[((turn - 1) as usize) % pattern.len()];
+            cached.insert(turn, reply.to_string());
+            if let Ok(actions) = super::parse_runtime_actions(reply, false, true) {
+                if super::repeated_actions(&cached, turn, &actions, 3, false, true) {
+                    stopped_turn = Some(turn);
+                    break;
+                }
+            }
+        }
+        assert_eq!(stopped_turn, Some(7), "expected short-cycle stop at turn 7");
+    }
+
+    #[test]
+    fn recover_mid_explore_crash_preserves_turn_budget_without_polluting_parent() {
+        use super::{RiskLevel, Target, WalEntry, WalRecord};
+        let parent_explore = r#"FC:{"id":"p1","type":"function","function":{"name":"explore","arguments":"{\"goal\":\"find bug\",\"max_turns\":4}"}}"#;
+        let entries = vec![
+            WalEntry {
+                seq: 1,
+                ts_ms: 1,
+                record: WalRecord::TaskCreated {
+                    task_id: "t-1".into(),
+                    goal: "fix bug".into(),
+                },
+            },
+            WalEntry {
+                seq: 2,
+                ts_ms: 2,
+                record: WalRecord::LlmResponse {
+                    task_id: "t-1".into(),
+                    turn: 1,
+                    response_text: parent_explore.into(),
+                    output_tokens: 15,
+                },
+            },
+            WalEntry {
+                seq: 3,
+                ts_ms: 3,
+                record: WalRecord::StepBegin {
+                    task_id: "t-1".into(),
+                    step_seq: 1,
+                    target: Target::Local,
+                    cmd: "explore find bug".into(),
+                    risk: RiskLevel::R0,
+                    idem_key: "t-1:1:explore".into(),
+                },
+            },
+            WalEntry {
+                seq: 4,
+                ts_ms: 4,
+                record: WalRecord::ExploreLlmResponse {
+                    task_id: "t-1".into(),
+                    parent_step_seq: 1,
+                    sub_turn: 1,
+                    response_text: "find needle".into(),
+                    output_tokens: 10,
+                },
+            },
+            WalEntry {
+                seq: 5,
+                ts_ms: 5,
+                record: WalRecord::ExploreStep {
+                    task_id: "t-1".into(),
+                    parent_step_seq: 1,
+                    sub_step_seq: 1,
+                    cmd: "find needle".into(),
+                    rc: Some(0),
+                    handle: None,
+                    digest: "solver.py:1".into(),
+                    outcome: super::StepOutcome::Ok,
+                },
+            },
+            WalEntry {
+                seq: 6,
+                ts_ms: 6,
+                record: WalRecord::ExploreLlmResponse {
+                    task_id: "t-1".into(),
+                    parent_step_seq: 1,
+                    sub_turn: 2,
+                    response_text: "done subagent finished".into(),
+                    output_tokens: 12,
+                },
+            },
+        ];
+        let ws = std::env::temp_dir().join(format!(
+            "ferrite-recover-mid-explore-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let (tasks, contexts, _, _, _, total_turns, unstarted) =
+            super::recover_all_tasks(&entries, &ws, true);
+        let _ = std::fs::remove_dir_all(&ws);
+
+        let task = &tasks["t-1"];
+        assert_eq!(task.turns, 3, "1 parent + 2 explore sub-turns");
+        assert_eq!(task.cached_responses.len(), 1);
+        assert_eq!(task.cached_responses[&1], parent_explore);
+        assert_eq!(total_turns, 1);
+        assert!(!unstarted.contains_key("t-1"));
+        assert_eq!(task.pending_recovery.len(), 1);
+        assert_eq!(task.pending_recovery[0].idem_key, "t-1:1:explore");
+        assert_eq!(contexts["t-1"].events().len(), 1);
+    }
 }
 
 async fn execute_gui_for_task(
