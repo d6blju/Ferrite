@@ -25,7 +25,7 @@ Ferrite addresses these problems at the runtime layer:
 | `bins/ferrite-init` | Init helper for container/runtime environments |
 | `bins/fe-uia` | Windows UI Automation helper binary |
 | `crates/fe-proto` | Wire protocol and shared risk/target types |
-| `crates/fe-dsl` | Primitive call definitions and parsers |
+| `crates/fe-dsl` | Primitive call definitions and parsers (the legacy batch DSL is disabled; native tool calling is the default) |
 | `crates/fe-wal` | Append-only WAL with CRC verification and recovery rules |
 | `crates/fe-io` | Output sanitization, LRU handle pool, and inline/paged formatting |
 | `crates/fe-ctx` | Prompt prefix management and sliding-window context folding |
@@ -53,7 +53,7 @@ cargo build --bins
 python3 -B -m unittest discover -s bench -p "test_*.py" -v
 ```
 
-> Daemon integration tests require Linux (`ferrited` / `ferctl` built in `target/debug` or pointed to by `FE_P0_BIN_DIR`) and Python 3.8+.
+> Daemon integration tests require Linux (`ferrited` / `ferctl` built in `target/debug` or pointed to by `FE_P0_BIN_DIR`) and Python 3.8+. The `probe` unit tests also need Python 3.8+ (PEP 578) and fail on older hosts; set `FE_ALLOW_SKIP_PROBE=1` to skip them on purpose.
 
 ### Run the daemon and submit a task
 
@@ -77,7 +77,8 @@ Prefer `--api-key-file` over `DEEPSEEK_API_KEY=...`: a key passed in the environ
 ## Documentation
 
 - [P0 Evaluation Protocol](docs/p0-evaluation.md)
-- [DSL & Native Tool Specification](docs/dsl-spec.md)
+- [Native Tool & Legacy DSL Specification](docs/dsl-spec.md) (the batch DSL is historical; `--tool-mode dsl` is rejected)
+- [Development Plan](ferrite_dev_plan.md)
 - [Verification Ledger](docs/verification-ledger.md)
 
 ## License

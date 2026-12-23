@@ -199,6 +199,8 @@ def run_ferrite_scenario(idx, name, goal, script_text):
 
     for line in tl_out.splitlines():
         m = re.search(r"LlmRequest turn=(\d+) in=(\d+) cached=(\d+)", line)
+        if m is None:
+            m = re.search(r"ExploreLlmRequest parent_seq=\d+ sub_turn=(\d+) in=(\d+) cached=(\d+)", line)
         if m:
             turns += 1
             inp = int(m.group(2))

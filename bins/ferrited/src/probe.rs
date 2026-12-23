@@ -317,6 +317,23 @@ mod tests {
             .is_ok_and(|s| s.success())
     }
 
+    /// Returns true when the probe tests can run. A host Python without PEP 578
+    /// fails the test instead of silently passing it; set FE_ALLOW_SKIP_PROBE=1
+    /// to skip deliberately (for example on a Python 3.6 build host).
+    fn audit_hooks_or_skip() -> bool {
+        if python3_supports_audit_hooks() {
+            return true;
+        }
+        if std::env::var("FE_ALLOW_SKIP_PROBE").as_deref() == Ok("1") {
+            eprintln!("skipping probe test: host python3 lacks sys.addaudithook (FE_ALLOW_SKIP_PROBE=1)");
+            return false;
+        }
+        panic!(
+            "host python3 lacks PEP 578 sys.addaudithook (Python 3.8+ required); \
+             run in a Python 3.8+ environment or set FE_ALLOW_SKIP_PROBE=1 to skip"
+        );
+    }
+
     async fn exec_probe(ws: &Path, script: &str) -> (Option<i32>, String, StepOutcome) {
         let data = TestDir::new("data");
         let monitor = Arc::new(observe::Monitor::new(ws, data.path(), "probe-test").unwrap());
@@ -327,8 +344,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_allows_readonly_file_read() {
-        if !python3_supports_audit_hooks() {
-            eprintln!("skipping probe test: host python3 lacks PEP 578 sys.addaudithook (requires Python 3.8+)");
+        if !audit_hooks_or_skip() {
             return;
         }
         let ws = TestDir::new("read");
@@ -341,8 +357,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_still_reads_ordinary_proc_files() {
-        if !python3_supports_audit_hooks() {
-            eprintln!("skipping probe test: host python3 lacks PEP 578 sys.addaudithook (requires Python 3.8+)");
+        if !audit_hooks_or_skip() {
             return;
         }
         let ws = TestDir::new("proc-ok");
@@ -355,8 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_write_flags_tamper_cannot_bypass() {
-        if !python3_supports_audit_hooks() {
-            eprintln!("skipping probe test: host python3 lacks PEP 578 sys.addaudithook (requires Python 3.8+)");
+        if !audit_hooks_or_skip() {
             return;
         }
         let ws = TestDir::new("tamper");
@@ -375,8 +389,7 @@ os.close(fd)
 
     #[tokio::test]
     async fn probe_blocks_additional_events_and_proc_environ() {
-        if !python3_supports_audit_hooks() {
-            eprintln!("skipping probe test: host python3 lacks PEP 578 sys.addaudithook (requires Python 3.8+)");
+        if !audit_hooks_or_skip() {
             return;
         }
         let ws = TestDir::new("events");
@@ -418,8 +431,7 @@ os.close(fd)
 
     #[tokio::test]
     async fn probe_caps_oversized_output_with_marker() {
-        if !python3_supports_audit_hooks() {
-            eprintln!("skipping probe test: host python3 lacks PEP 578 sys.addaudithook (requires Python 3.8+)");
+        if !audit_hooks_or_skip() {
             return;
         }
         let ws = TestDir::new("big-out");

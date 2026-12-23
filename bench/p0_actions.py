@@ -112,6 +112,7 @@ def ferrite(events, mode, status):
     # Consume the CLI's structured event boundaries, never split embedded newlines.
     turns = []
     started = {}
+    sub_count = {}
     previous = -1
     for event in events:
         seq, kind, detail = event["seq"], event["kind"], event["detail"]
@@ -129,6 +130,25 @@ def ferrite(events, mode, status):
                 raise ValueError("missing or duplicate response")
             turns[-1][2:4] = [int(m[2]), _action(m[3], mode)]
             turns[-1][5] = m[3]
+        elif kind == "ExploreLlmRequest":
+            # Explore sub-turns are billable model calls and advance the parent's
+            # turn counter, so each one is a row of its own and is never dropped.
+            m = re.fullmatch(r"parent_seq=(\d+) sub_turn=(\d+) in=(\d+) cached=(\d+)", detail)
+            if not m or int(m[2]) != sub_count.get(m[1], 0)+1 or (turns and turns[-1][2] is None):
+                raise ValueError("missing or duplicate explore request")
+            sub_count[m[1]] = int(m[2])
+            turns.append([int(m[3]), int(m[4]), None, None, [], ""])
+        elif kind == "ExploreLlmResponse":
+            m = re.fullmatch(r"parent_seq=(\d+) sub_turn=(\d+) out=(\d+) text=(.*)", detail, re.S)
+            if not m or not turns or turns[-1][2] is not None or int(m[2]) != sub_count.get(m[1], 0):
+                raise ValueError("missing or duplicate explore response")
+            turns[-1][2:4] = [int(m[3]), _action(m[4], mode)]
+            turns[-1][5] = m[4]
+        elif kind == "ExploreStep":
+            m = re.fullmatch(r"parent_seq=\d+ sub_seq=\d+ outcome=(\S+) rc=(\S+) cmd=.*", detail, re.S)
+            if not m or not turns:
+                raise ValueError("invalid explore step")
+            turns[-1][4].append(("StepEnd", f"seq=0 outcome={m[1]} rc={m[2]} handle=None digest="))
         elif turns:
             # A background process can finish after an intervening read. Its
             # exit code belongs to the initiating turn, not the later request.

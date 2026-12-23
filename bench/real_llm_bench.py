@@ -417,7 +417,24 @@ def run_baseline_scenario(sc, base_url, api_key, model, cache_weight, trace=Fals
 def parse_ferrite_timeline_usage(timeline_text):
     requests = {}
     outputs = {}
+    sub_requests = {}
+    sub_outputs = {}
     for line in timeline_text.splitlines():
+        # Explore sub-agent calls are billed too. They share the parent's turn counter.
+        m_sreq = re.fullmatch(r"\[\d+\] ExploreLlmRequest parent_seq=(\d+) sub_turn=(\d+) in=(\d+) cached=(\d+)", line)
+        if m_sreq:
+            key = (int(m_sreq[1]), int(m_sreq[2]))
+            if key in sub_requests:
+                raise ValueError("duplicate Ferrite ExploreLlmRequest")
+            sub_requests[key] = (int(m_sreq[3]), int(m_sreq[4]))
+            continue
+        m_sresp = re.match(r"^\[\d+\] ExploreLlmResponse parent_seq=(\d+) sub_turn=(\d+) out=(\d+) text=", line)
+        if m_sresp:
+            key = (int(m_sresp[1]), int(m_sresp[2]))
+            if key in sub_outputs:
+                raise ValueError("duplicate Ferrite ExploreLlmResponse")
+            sub_outputs[key] = int(m_sresp[3])
+            continue
         m_req = re.fullmatch(r"\[\d+\] LlmRequest turn=(-?\d+) in=(\d+) cached=(\d+)", line)
         if m_req:
             turn, prompt, cached = map(int, m_req.groups())
@@ -433,13 +450,20 @@ def parse_ferrite_timeline_usage(timeline_text):
             outputs[turn] = output
     if not requests or requests.keys() != outputs.keys():
         raise ValueError("missing Ferrite usage records")
-    if min(requests) != 1 or max(requests) != len(requests):
+    if sub_requests.keys() != sub_outputs.keys():
+        raise ValueError("missing Ferrite explore usage records")
+    total_turns = len(requests) + len(sub_requests)
+    if min(requests) != 1 or max(requests) > total_turns or (not sub_requests and max(requests) != len(requests)):
         raise ValueError("Ferrite turn numbers must cover 1 through N")
     for turn, (prompt, cached) in requests.items():
         validate_usage(prompt, cached, outputs[turn])
+    for key, (prompt, cached) in sub_requests.items():
+        validate_usage(prompt, cached, sub_outputs[key])
     return (
-        len(requests), sum(prompt for prompt, cached in requests.values()),
-        sum(cached for prompt, cached in requests.values()), sum(outputs.values()),
+        total_turns,
+        sum(prompt for prompt, cached in requests.values()) + sum(p for p, c in sub_requests.values()),
+        sum(cached for prompt, cached in requests.values()) + sum(c for p, c in sub_requests.values()),
+        sum(outputs.values()) + sum(sub_outputs.values()),
     )
 
 

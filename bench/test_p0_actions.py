@@ -169,3 +169,41 @@ class ActionTests(unittest.TestCase):
                         [dict(turns[0],prompt_tokens=11),turns[1]]):
             with self.assertRaises(ValueError):
                 actions.verify(invalid,measurement)
+
+    def test_explore_sub_turns_are_billed_and_turn_numbers_may_skip(self):
+        def fc(name):
+            return "FC:"+json.dumps({"function":{"name":name,"arguments":"{}"}})
+        stream = events(
+            ("LlmRequest", "turn=1 in=100 cached=50"),
+            ("LlmResponse", "turn=1 out=10 text="+fc("explore")),
+            ("ExploreLlmRequest", "parent_seq=1 sub_turn=1 in=40 cached=0"),
+            ("ExploreLlmResponse", "parent_seq=1 sub_turn=1 out=5 text="+fc("read")),
+            ("ExploreStep", "parent_seq=1 sub_seq=1 outcome=ok rc=Some(0) cmd=read x"),
+            ("ExploreLlmRequest", "parent_seq=1 sub_turn=2 in=60 cached=40"),
+            ("ExploreLlmResponse", "parent_seq=1 sub_turn=2 out=6 text="+fc("done")),
+            ("LlmRequest", "turn=4 in=120 cached=100"),
+            ("LlmResponse", "turn=4 out=7 text="+fc("done")),
+        )
+        rows = actions.ferrite(stream, "native", "Completed")
+        self.assertEqual([r["action"] for r in rows], ["explore", "read", "done", "done"])
+        self.assertEqual(sum(r["prompt_tokens"] for r in rows), 320)
+        self.assertEqual(sum(r["output_tokens"] for r in rows), 28)
+        self.assertEqual(rows[1]["outcome"], "ok")
+        # A skipped or repeated sub-turn is an accounting error, not silently ignored.
+        broken = [e for e in stream if e["detail"] != "parent_seq=1 sub_turn=1 in=40 cached=0"]
+        with self.assertRaises(ValueError):
+            actions.ferrite(broken, "native", "Completed")
+
+    def test_timeline_usage_counts_explore_sub_turns(self):
+        from real_llm_bench import parse_ferrite_timeline_usage
+        text = "\n".join([
+            "[1] LlmRequest turn=1 in=100 cached=50",
+            "[2] LlmResponse turn=1 out=10 text=x",
+            "[3] ExploreLlmRequest parent_seq=1 sub_turn=1 in=40 cached=0",
+            "[4] ExploreLlmResponse parent_seq=1 sub_turn=1 out=5 text=y",
+            "[5] LlmRequest turn=3 in=120 cached=100",
+            "[6] LlmResponse turn=3 out=7 text=z",
+        ])
+        self.assertEqual(parse_ferrite_timeline_usage(text), (3, 260, 150, 22))
+        with self.assertRaises(ValueError):
+            parse_ferrite_timeline_usage(text.replace("[4] ExploreLlmResponse parent_seq=1 sub_turn=1 out=5 text=y\n", ""))

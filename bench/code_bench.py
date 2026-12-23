@@ -249,6 +249,8 @@ def run_ferrite_coding(idx, name, ws, goal, script_text):
     eff_in = 0.0
     for line in tl_out.splitlines():
         m = re.search(r"LlmRequest turn=(\d+) in=(\d+) cached=(\d+)", line)
+        if m is None:
+            m = re.search(r"ExploreLlmRequest parent_seq=\d+ sub_turn=(\d+) in=(\d+) cached=(\d+)", line)
         if m:
             turns += 1
             inp = int(m.group(2))
